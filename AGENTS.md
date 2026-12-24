@@ -91,6 +91,32 @@ Padrões:
 - Não deixar código comentado, `TODO` sem issue, ou funções não usadas.
 - Antes de renomear símbolo exportado, localizar todas as referências.
 
+## Commits
+
+Seguir [Conventional Commits](https://www.conventionalcommits.org/pt-br/v1.0.0/).
+
+Formato:
+
+```
+<tipo>(<escopo>): <descrição>
+
+<corpo opcional>
+
+<rodapé opcional>
+```
+
+- **Tipos permitidos**: `feat`, `fix`, `refactor`, `perf`, `test`, `docs`, `build`, `ci`, `chore`, `style`, `revert`.
+- **Escopo** é o recurso ou camada afetada, em minúsculas: `transaction`, `category`, `user`, `repository`, `config`, `docker`, `deps`. Omitir só quando a mudança for transversal.
+- **Descrição**: modo imperativo, em português, minúscula no início, sem ponto final, até 72 caracteres. Ex.: `feat(transaction): adiciona parcelamento com arredondamento em centavos`.
+- **Corpo**: obrigatório quando a mudança não é óbvia pelo diff. Explicar o motivo, não o que foi feito linha a linha. Quebrar linhas em até 72 caracteres.
+- **Breaking change**: adicionar rodapé `BREAKING CHANGE: <o que quebrou e como migrar>` ou `!` após o escopo (`feat(transaction)!: ...`).
+- **Rodapé**: referências a issues no formato `Refs: #123`.
+- **Uma mudança lógica por commit**. Não misturar refatoração com correção de bug ou nova funcionalidade no mesmo commit.
+- Cada commit deve compilar e passar em `gofmt`, `go vet` e `go build`. Não commitar código quebrado.
+- Não usar mensagens genéricas como `wip`, `ajustes`, `fix`, `update`, `commit`. Se a mudança não cabe em uma descrição clara, separe em commits.
+- Nunca commitar `.env`, binários, `tmp/`, segredos ou dados locais do MongoDB. Conferir `git status` antes de commitar.
+- Não reescrever commits já publicados (`push --force`) sem autorização explícita.
+
 ## Entrega
 
 - Responder em português.
