@@ -5,6 +5,7 @@ import (
 	"go-fcontrol-api/src/models"
 	"go-fcontrol-api/src/repositories"
 	"log/slog"
+	"regexp"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
@@ -25,8 +26,8 @@ func (s *CategoryService) GetCategory(ctx context.Context, queryParam models.Cat
 	if queryParam.Name != "" || queryParam.Type != "" {
 		filter = bson.M{
 			"$and": bson.A{
-				bson.M{"name": bson.M{"$regex": queryParam.Name, "$options": "i"}},
-				bson.M{"type": bson.M{"$regex": queryParam.Type, "$options": "i"}},
+				bson.M{"name": bson.M{"$regex": regexp.QuoteMeta(queryParam.Name), "$options": "i"}},
+				bson.M{"type": bson.M{"$regex": regexp.QuoteMeta(queryParam.Type), "$options": "i"}},
 			},
 		}
 	}
