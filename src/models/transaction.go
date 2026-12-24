@@ -44,6 +44,8 @@ type Transaction struct {
 	ID         bson.ObjectID `form:"id" bson:"_id,omitempty" json:"id"`
 	UserId     bson.ObjectID `form:"user_id" bson:"user_id" json:"user_id"`
 	CategoryID bson.ObjectID `form:"category_id" bson:"category_id" json:"category_id"`
+	// Cartão usado quando payment_method é credit_card
+	CreditCardID bson.ObjectID `form:"credit_card_id" bson:"credit_card_id,omitempty" json:"credit_card_id,omitempty"`
 
 	Type            TransactionType `form:"type" bson:"type" json:"type"`                                     // Receita ou despesa
 	Amount          float64         `form:"amount" bson:"amount" json:"amount"`                               // Valor total
