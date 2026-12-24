@@ -6,24 +6,127 @@ info:
     API REST do sistema de controle financeiro (backend Go + Gin + MongoDB).
 
     Este contrato descreve o comportamento atual do código.
-    Ainda não há autenticação: `user_id` é informado pelo cliente e não é validado
-    contra um token. Não usar em produção sem autenticação.
+
+    Autenticação: rotas de lançamento, categoria e cartão exigem `Authorization: Bearer <access_token>`.
+    A identidade vem do token; `user_id` não é aceito como parâmetro nem no body.
+    Sem token válido: 401. Recursos de outro usuário retornam 404 (não é revelada a existência).
+
+    Fluxo: `POST /auth/login` retorna o `access_token` e grava o refresh token em cookie
+    HttpOnly restrito a `/auth`. `POST /auth/refresh` rotaciona o refresh token.
+    Reuso de refresh token revoga toda a família de sessões.
 servers:
   - url: http://localhost:8080
     description: Fcontrol API local
+security:
+  - bearerAuth: []
 tags:
+  - name: Auth
+    description: Login, renovação de sessão e usuário autenticado
   - name: Transaction
     description: Lançamentos de receita e despesa
   - name: Category
     description: Categorias de lançamentos
   - name: User
     description: Usuários
+  - name: CreditCard
+    description: Cartões de crédito usados como forma de pagamento de lançamentos
 paths:
+  /auth/login:
+    post:
+      tags: [Auth]
+      summary: Login com e-mail e senha
+      operationId: login
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email:
+                  type: string
+                  format: email
+                password:
+                  type: string
+                  format: password
+            example:
+              email: aristides@example.com
+              password: senha-forte-123
+      responses:
+        "200":
+          description: Autenticado. Refresh token em cookie `refresh_token` (HttpOnly, Secure, SameSite=Lax, path `/auth`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /auth/refresh:
+    post:
+      tags: [Auth]
+      summary: Renova o access token e rotaciona o refresh token
+      description: Lê o refresh token do cookie `refresh_token`. Um token já usado derruba a família de sessões.
+      operationId: refreshToken
+      security: []
+      responses:
+        "200":
+          description: Novo access token; cookie de refresh atualizado
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /auth/logout:
+    post:
+      tags: [Auth]
+      summary: Revoga a sessão atual
+      operationId: logout
+      security: []
+      responses:
+        "204":
+          description: Sessão revogada e cookie removido (sem corpo)
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /auth/me:
+    get:
+      tags: [Auth]
+      summary: Usuário autenticado
+      operationId: getMe
+      responses:
+        "200":
+          description: Usuário do token (sem senha)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message:
+                    type: string
+                  data:
+                    $ref: "#/components/schemas/UserResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
   /:
     get:
       tags: [Health]
       summary: Mensagem de boas-vindas
       operationId: root
+      security: []
       responses:
         "200":
           description: OK
@@ -50,13 +153,6 @@ paths:
         Para ver receitas use `type=income`; para ver tudo use `type=all`.
       operationId: listTransactions
       parameters:
-        - name: user_id
-          in: query
-          required: false
-          description: Filtra pelo dono do lançamento
-          schema:
-            type: string
-            example: 6b2d2dc2f26834af187443d0
         - name: category_id
           in: query
           required: false
@@ -108,6 +204,8 @@ paths:
         gera o array `installments` com os valores em centavos (diferença de arredondamento
         na última parcela) e vencimentos mensais a partir de `due_date`.
         Dinheiro (`cash`) não aceita parcelas.
+        Com `payment_method: credit_card`, `credit_card_id` é obrigatório e deve ser um cartão do mesmo usuário.
+        Com qualquer outra forma de pagamento, `credit_card_id` é rejeitado.
       operationId: createTransaction
       requestBody:
         required: true
@@ -119,7 +217,6 @@ paths:
               avista:
                 summary: Despesa à vista
                 value:
-                  user_id: 6b2d2dc2f26834af187443d0
                   category_id: 6b2d2dc2f26834af187443d1
                   type: expense
                   amount: 80
@@ -131,12 +228,12 @@ paths:
               parcelado:
                 summary: Despesa parcelada em 3x
                 value:
-                  user_id: 6b2d2dc2f26834af187443d0
                   category_id: 6b2d2dc2f26834af187443d1
                   type: expense
                   amount: 100
                   description: Notebook
                   payment_method: credit_card
+                  credit_card_id: 6b2d2dc2f26834af187443d2
                   transaction_date: "2026-12-24T12:00:00Z"
                   due_date: "2026-12-31T12:00:00Z"
                   installment_count: 3
@@ -270,7 +367,6 @@ paths:
             schema:
               $ref: "#/components/schemas/CategoryInput"
             example:
-              user_id: 6b2d2dc2f26834af187443d0
               name: Alimentação
               color: "#22c55e"
               type: expense
@@ -334,15 +430,43 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
 
-  /user:
+  /credit-card:
     get:
-      tags: [User]
-      summary: Lista usuários
-      description: Retorna usuários sem senha.
-      operationId: listUsers
+      tags: [CreditCard]
+      summary: Lista cartões do usuário
+      description: Retorna até 100 cartões do usuário, ordenados por nome.
+      operationId: listCreditCards
       responses:
         "200":
-          description: Lista de usuários
+          description: Lista de cartões
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreditCardListResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    post:
+      tags: [CreditCard]
+      summary: Cria cartão
+      operationId: createCreditCard
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreditCardInput"
+            example:
+              name: Nubank
+              closing_day: 3
+              due_day: 10
+              limit_cents: 500000
+      responses:
+        "201":
+          description: Cartão criado
           content:
             application/json:
               schema:
@@ -350,18 +474,103 @@ paths:
                 properties:
                   message:
                     type: string
+                    example: Credit card created successfully
                   data:
-                    type: array
-                    items:
-                      $ref: "#/components/schemas/UserResponse"
+                    $ref: "#/components/schemas/CreditCard"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "422":
+          $ref: "#/components/responses/ValidationError"
         "500":
           $ref: "#/components/responses/InternalError"
+
+  /credit-card/{id}:
+    parameters:
+      - $ref: "#/components/parameters/CreditCardId"
+    get:
+      tags: [CreditCard]
+      summary: Busca cartão
+      description: Retorna 404 se o cartão não existir ou pertencer a outro usuário.
+      operationId: getCreditCard
+      responses:
+        "200":
+          description: Cartão encontrado
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message:
+                    type: string
+                    example: ok
+                  data:
+                    $ref: "#/components/schemas/CreditCard"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    put:
+      tags: [CreditCard]
+      summary: Atualiza cartão
+      description: Substitui `name`, `closing_day`, `due_day` e `limit_cents`. O dono não muda.
+      operationId: updateCreditCard
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreditCardInput"
+      responses:
+        "200":
+          description: Cartão atualizado
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message:
+                    type: string
+                    example: Credit card updated successfully
+                  data:
+                    $ref: "#/components/schemas/CreditCard"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    delete:
+      tags: [CreditCard]
+      summary: Remove cartão
+      description: Recusada (409) se houver lançamentos vinculados ao cartão.
+      operationId: deleteCreditCard
+      responses:
+        "204":
+          description: Removido (sem corpo)
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: Cartão possui lançamentos vinculados
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /user:
     post:
       tags: [User]
       summary: Cria usuário
-      description: |
-        Atenção: a senha ainda é gravada sem hash. Corrigir antes de uso real.
+      description: A senha é armazenada com bcrypt. Rota pública (sem autenticação).
       operationId: createUser
+      security: []
       requestBody:
         required: true
         content:
@@ -390,6 +599,11 @@ paths:
           $ref: "#/components/responses/InternalError"
 
 components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
   parameters:
     TransactionId:
       name: id
@@ -409,8 +623,35 @@ components:
         type: string
         pattern: "^[a-f0-9]{24}$"
         example: 6b2d2dc2f26834af187443d1
+    CreditCardId:
+      name: id
+      in: path
+      required: true
+      description: ObjectID do cartão (24 caracteres hexadecimais)
+      schema:
+        type: string
+        pattern: "^[a-f0-9]{24}$"
+        example: 6b2d2dc2f26834af187443d2
 
   schemas:
+    AuthResponse:
+      type: object
+      properties:
+        message:
+          type: string
+          example: ok
+        data:
+          type: object
+          properties:
+            access_token:
+              type: string
+            token_type:
+              type: string
+              example: Bearer
+            expires_in:
+              type: integer
+              description: Validade do access token em segundos
+              example: 900
     TransactionType:
       type: string
       enum: [income, expense]
@@ -427,11 +668,8 @@ components:
       enum: [cash, bank_transfer, credit_card, debit_card, pix]
     TransactionInput:
       type: object
-      required: [user_id, category_id, type, amount, description, payment_method, transaction_date, due_date]
+      required: [category_id, type, amount, description, payment_method, transaction_date, due_date]
       properties:
-        user_id:
-          type: string
-          description: ObjectID do dono do lançamento
         category_id:
           type: string
           description: ObjectID de categoria existente, do mesmo usuário e do mesmo tipo do lançamento
@@ -448,6 +686,9 @@ components:
           type: string
         payment_method:
           $ref: "#/components/schemas/PaymentMethod"
+        credit_card_id:
+          type: string
+          description: ObjectID do cartão (`/credit-card`). Obrigatório com `credit_card`, proibido nas demais formas de pagamento.
         transaction_date:
           type: string
           format: date-time
@@ -518,11 +759,58 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/Transaction"
+    CreditCardInput:
+      type: object
+      required: [name, closing_day, due_day]
+      properties:
+        name:
+          type: string
+          maxLength: 60
+          description: Nome do cartão, sem espaços no início e no fim
+        closing_day:
+          type: integer
+          minimum: 1
+          maximum: 31
+          description: Dia do fechamento da fatura
+        due_day:
+          type: integer
+          minimum: 1
+          maximum: 31
+          description: Dia do vencimento da fatura
+        limit_cents:
+          type: integer
+          format: int64
+          minimum: 0
+          nullable: true
+          description: Limite em centavos. `null` quando não informado.
+    CreditCard:
+      allOf:
+        - $ref: "#/components/schemas/CreditCardInput"
+        - type: object
+          properties:
+            id:
+              type: string
+              example: 6b2d2dc2f26834af187443d2
+            created_at:
+              type: string
+              format: date-time
+            updated_at:
+              type: string
+              format: date-time
+              nullable: true
+    CreditCardListResponse:
+      type: object
+      properties:
+        message:
+          type: string
+          example: ok
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/CreditCard"
     CategoryInput:
       type: object
       properties:
-        user_id:
-          type: string
         name:
           type: string
         color:
@@ -587,6 +875,16 @@ components:
             $ref: "#/components/schemas/FieldError"
 
   responses:
+    Unauthorized:
+      description: Token ausente, inválido ou expirado
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              error:
+                type: string
+                example: Unauthorized
     BadRequest:
       description: Requisição inválida (JSON malformado, id inválido)
       content:

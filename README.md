@@ -94,7 +94,6 @@ Todas as rotas respondem em JSON. Não há autenticação no backend atualmente 
 | `GET` | `/` | Mensagem de boas-vindas | `200` |
 | `GET` | `/transaction` | Lista lançamentos; filtros via query string (campos de `Transaction`) | `200` |
 | `POST` | `/transaction` | Cria lançamento (JSON) | `201` |
-| `GET` | `/user` | Lista usuários; filtros via query string (`id`, `name`, `email`) | `200` |
 | `POST` | `/user` | Cria usuário (JSON: `name`, `email`, `password`) | `200` |
 | `GET` | `/category/all` | Lista categorias; filtros via query string (`user_id`, `name`, `color`, `type`) | `200` |
 | `POST` | `/category` | Cria categoria (JSON) | `200` |
