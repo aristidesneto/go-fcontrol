@@ -40,25 +40,53 @@ paths:
     get:
       tags: [Transaction]
       summary: Lista lançamentos
-      description: Filtros opcionais por igualdade. Sem filtros, retorna todos os lançamentos.
+      description: |
+        Lista lançamentos ordenados por `transaction_date` decrescente.
+
+        Padrões quando os filtros não são informados:
+        - `type`: `expense` (somente despesas).
+        - `month`: mês atual, no fuso `America/Sao_Paulo`.
+
+        Para ver receitas use `type=income`; para ver tudo use `type=all`.
       operationId: listTransactions
       parameters:
         - name: user_id
           in: query
           required: false
+          description: Filtra pelo dono do lançamento
           schema:
             type: string
             example: 6b2d2dc2f26834af187443d0
         - name: category_id
           in: query
           required: false
+          description: Filtra por categoria (ObjectID)
           schema:
             type: string
         - name: type
           in: query
           required: false
+          description: Tipo do lançamento. Padrão `expense`.
           schema:
-            $ref: "#/components/schemas/TransactionType"
+            $ref: "#/components/schemas/TransactionTypeFilter"
+        - name: month
+          in: query
+          required: false
+          description: |
+            Mês no formato `YYYY-MM`. Padrão é o mês atual.
+            Lançamento parcelado entra no mês que contém o vencimento de alguma parcela. A resposta sempre traz todas as parcelas do lançamento.
+            Lançamento sem parcelas entra pelo `transaction_date`.
+          schema:
+            type: string
+            pattern: "^[0-9]{4}-(0[1-9]|1[0-2])$"
+            example: "2026-12"
+        - name: name
+          in: query
+          required: false
+          description: Busca parcial na descrição, sem diferenciar maiúsculas e minúsculas. Caracteres especiais são tratados como texto literal.
+          schema:
+            type: string
+            example: mercado
       responses:
         "200":
           description: Lista de lançamentos
@@ -66,6 +94,10 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/TransactionListResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "422":
+          $ref: "#/components/responses/ValidationError"
         "500":
           $ref: "#/components/responses/InternalError"
     post:
@@ -385,6 +417,11 @@ components:
       description: |
         Receita (`income`) ou despesa (`expense`). O código também define `transfer`,
         mas a validação atual aceita apenas `income` e `expense`.
+    TransactionTypeFilter:
+      type: string
+      enum: [income, expense, all]
+      default: expense
+      description: Filtro de tipo na listagem. `all` remove o filtro de tipo.
     PaymentMethod:
       type: string
       enum: [cash, bank_transfer, credit_card, debit_card, pix]

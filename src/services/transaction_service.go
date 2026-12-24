@@ -8,7 +8,10 @@ import (
 	"go-fcontrol-api/src/repositories"
 	"log/slog"
 	"math"
+	"regexp"
+	"strings"
 	"time"
+	_ "time/tzdata"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
@@ -38,7 +41,32 @@ func (e *ValidationError) Error() string {
 type TransactionFilter struct {
 	UserID     string
 	CategoryID string
-	Type       string
+	Type       string // "expense" (padrão), "income" ou "all"
+	Month      string // YYYY-MM; vazio usa o mês atual
+	Name       string // busca parcial, sem diferenciar maiúsculas, em description
+}
+
+// financeLocation define o fuso usado para determinar o mês.
+var financeLocation *time.Location
+
+func init() {
+	loc, err := time.LoadLocation("America/Sao_Paulo")
+	if err != nil {
+		panic(err)
+	}
+	financeLocation = loc
+}
+
+// monthRange devolve o intervalo [início, fim) do mês em YYYY-MM, ou do mês de now quando month é vazio.
+func monthRange(month string, now time.Time) (time.Time, time.Time, error) {
+	if month == "" {
+		month = now.In(financeLocation).Format("2006-01")
+	}
+	start, err := time.ParseInLocation("2006-01", month, financeLocation)
+	if err != nil {
+		return time.Time{}, time.Time{}, err
+	}
+	return start, start.AddDate(0, 1, 0), nil
 }
 
 type TransactionService struct {
@@ -55,6 +83,10 @@ func NewTransactionService() *TransactionService {
 
 func (s *TransactionService) GetTransactions(ctx context.Context, f TransactionFilter) ([]models.Transaction, error) {
 	filter := bson.M{}
+	var fields []FieldError
+	add := func(field, msg string) {
+		fields = append(fields, FieldError{Field: field, Message: msg})
+	}
 
 	if f.UserID != "" {
 		id, err := parseID("user_id", f.UserID)
@@ -70,8 +102,35 @@ func (s *TransactionService) GetTransactions(ctx context.Context, f TransactionF
 		}
 		filter["category_id"] = id
 	}
-	if f.Type != "" {
-		filter["type"] = f.Type
+
+	start, end, err := monthRange(f.Month, time.Now())
+	if err != nil {
+		add("month", "month must be in format YYYY-MM")
+	} else {
+		// Parcelado: o mês vale pelo vencimento de alguma parcela.
+		// Não parcelado: vale pela data do lançamento.
+		filter["$or"] = bson.A{
+			bson.M{"installments": bson.M{"$elemMatch": bson.M{"due_date": bson.M{"$gte": start, "$lt": end}}}},
+			bson.M{"installments.0": bson.M{"$exists": false}, "transaction_date": bson.M{"$gte": start, "$lt": end}},
+		}
+	}
+
+	switch f.Type {
+	case "", string(models.ExpenseTransaction):
+		filter["type"] = models.ExpenseTransaction
+	case string(models.IncomeTransaction):
+		filter["type"] = models.IncomeTransaction
+	case "all":
+	default:
+		add("type", "type must be expense, income or all")
+	}
+
+	if name := strings.TrimSpace(f.Name); name != "" {
+		filter["description"] = bson.M{"$regex": regexp.QuoteMeta(name), "$options": "i"}
+	}
+
+	if len(fields) > 0 {
+		return nil, &ValidationError{Fields: fields}
 	}
 
 	return s.repo.GetTransactions(ctx, filter)

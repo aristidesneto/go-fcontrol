@@ -21,7 +21,8 @@ func NewTransactionController() *TransactionController {
 	}
 }
 
-// GetTransaction aceita os filtros opcionais user_id, category_id e type na query string.
+// GetTransaction aceita os filtros opcionais na query string: user_id, category_id, type,
+// month (YYYY-MM) e name. Sem type retorna despesas; sem month retorna o mês atual.
 func (cc *TransactionController) GetTransaction(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -30,6 +31,8 @@ func (cc *TransactionController) GetTransaction(c *gin.Context) {
 		UserID:     c.Query("user_id"),
 		CategoryID: c.Query("category_id"),
 		Type:       c.Query("type"),
+		Month:      c.Query("month"),
+		Name:       c.Query("name"),
 	}
 
 	transactions, err := cc.service.GetTransactions(ctx, filter)
