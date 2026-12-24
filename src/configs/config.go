@@ -11,6 +11,11 @@ import (
 type Config struct {
 	AppName  string
 	Database Database
+	Auth     Auth
+}
+
+type Auth struct {
+	JWTSecret string
 }
 
 type Database struct {
@@ -30,9 +35,14 @@ func LoadConfig() error {
 	appName := os.Getenv("APP_NAME")
 	dbName := os.Getenv("MONGODB_DATABASE")
 	dbUri := os.Getenv("MONGODB_URI")
+	jwtSecret := os.Getenv("JWT_SECRET")
 
 	if appName == "" || dbName == "" || dbUri == "" {
 		return errors.New("missing required environment variables")
+	}
+	// HS256 exige chave com pelo menos 256 bits.
+	if len(jwtSecret) < 32 {
+		return errors.New("JWT_SECRET must have at least 32 bytes")
 	}
 
 	EnvConfig = &Config{
@@ -40,6 +50,9 @@ func LoadConfig() error {
 		Database: Database{
 			Name: os.Getenv("MONGODB_DATABASE"),
 			Uri:  os.Getenv("MONGODB_URI"),
+		},
+		Auth: Auth{
+			JWTSecret: jwtSecret,
 		},
 	}
 

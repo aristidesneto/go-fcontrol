@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"go-fcontrol-api/src/configs"
+	"go-fcontrol-api/src/repositories"
 	"go-fcontrol-api/src/routers"
 	"log"
 	"log/slog"
@@ -16,6 +17,17 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+// ensureIndexes cria os índices de usuários e refresh tokens, explícitos e na inicialização.
+func ensureIndexes() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	if err := repositories.NewUserRepository().EnsureIndexes(ctx); err != nil {
+		return err
+	}
+	return repositories.NewRefreshTokenRepository().EnsureIndexes(ctx)
+}
+
 func main() {
 
 	if err := configs.LoadConfig(); err != nil {
@@ -26,6 +38,10 @@ func main() {
 	configs.InitMongo()
 	defer configs.DisconnectMongo()
 
+	if err := ensureIndexes(); err != nil {
+		log.Fatalf("Failed to create indexes: %v", err)
+	}
+
 	routes := gin.Default()
 	config := cors.DefaultConfig()
 	config.AllowOrigins = []string{"http://localhost:5173"}
@@ -35,7 +51,9 @@ func main() {
 
 	routes.Use(cors.New(config))
 
-	routers.InitRouter(routes)
+	if err := routers.InitRouter(routes); err != nil {
+		log.Fatalf("Failed to init routes: %v", err)
+	}
 
 	srv := &http.Server{
 		Addr:    ":8080",
