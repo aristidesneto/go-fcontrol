@@ -2,13 +2,18 @@ package services
 
 import (
 	"context"
+	"errors"
 	"go-fcontrol-api/src/models"
 	"go-fcontrol-api/src/repositories"
 	"log/slog"
 	"regexp"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
 )
+
+// ErrCategoryNotFound indica categoria inexistente ou de outro usuário.
+var ErrCategoryNotFound = errors.New("category not found")
 
 type CategoryService struct {
 	repo repositories.CategoryRepository
@@ -31,17 +36,9 @@ func (s *CategoryService) GetCategory(ctx context.Context, queryParam models.Cat
 			},
 		}
 	}
+	filter["user_id"] = queryParam.UserId
 
 	return s.repo.GetCategory(ctx, filter)
-}
-
-func (s *CategoryService) GetById(ctx context.Context, id string) (models.Category, error) {
-	category, err := s.repo.FindById(ctx, id)
-	if err != nil {
-		return models.Category{}, err
-	}
-
-	return category, nil
 }
 
 func (s *CategoryService) CreateCategory(ctx context.Context, category models.Category) (*models.Category, error) {
@@ -56,39 +53,39 @@ func (s *CategoryService) CreateCategory(ctx context.Context, category models.Ca
 	return &category, nil
 }
 
-func (s *CategoryService) UpdateCategory(ctx context.Context, id string, input models.Category) (models.Category, error) {
-	_, err := s.repo.FindById(ctx, id)
-	if err != nil {
-		slog.Debug("Category not found", "error", err)
-		return models.Category{}, err
-	}
-
-	_, err = s.repo.UpdateCategory(ctx, id, input)
+func (s *CategoryService) UpdateCategory(ctx context.Context, userID bson.ObjectID, id string, input models.Category) (models.Category, error) {
+	oid, err := parseID("id", id)
 	if err != nil {
 		return models.Category{}, err
 	}
 
-	updatedCategory, err := s.repo.FindById(ctx, id)
+	res, err := s.repo.UpdateCategory(ctx, oid, userID, input)
 	if err != nil {
 		return models.Category{}, err
 	}
+	if res.MatchedCount == 0 {
+		return models.Category{}, ErrCategoryNotFound
+	}
 
-	return updatedCategory, nil
+	category, err := s.repo.FindByIDAndUser(ctx, oid, userID)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return models.Category{}, ErrCategoryNotFound
+	}
+	return category, err
 }
 
-func (s *CategoryService) DeleteCategory(ctx context.Context, id string) (models.Category, error) {
-	slog.Debug("Removing category", "id", id)
-
-	category, err := s.repo.FindById(ctx, id)
+func (s *CategoryService) DeleteCategory(ctx context.Context, userID bson.ObjectID, id string) error {
+	oid, err := parseID("id", id)
 	if err != nil {
-		slog.Debug("Category not found", "error", err)
-		return models.Category{}, err
+		return err
 	}
 
-	_, err = s.repo.DeleteCategory(ctx, category.ID.Hex())
+	res, err := s.repo.DeleteCategory(ctx, oid, userID)
 	if err != nil {
-		return models.Category{}, err
+		return err
 	}
-
-	return models.Category{}, nil
+	if res.DeletedCount == 0 {
+		return ErrCategoryNotFound
+	}
+	return nil
 }

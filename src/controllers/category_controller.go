@@ -2,6 +2,8 @@ package controllers
 
 import (
 	"context"
+	"errors"
+	"go-fcontrol-api/src/middlewares"
 	"go-fcontrol-api/src/models"
 	"go-fcontrol-api/src/services"
 	"net/http"
@@ -24,6 +26,12 @@ func (cc *CategoryController) GetCategory(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
+	userID, ok := middlewares.CurrentUserID(c)
+	if !ok {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "Unauthorized"})
+		return
+	}
+
 	var filter models.Category
 	if err := c.ShouldBindQuery(&filter); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{
@@ -32,6 +40,7 @@ func (cc *CategoryController) GetCategory(c *gin.Context) {
 		})
 		return
 	}
+	filter.UserId = userID
 
 	categories, err := cc.service.GetCategory(ctx, filter)
 	if err != nil {
@@ -51,6 +60,12 @@ func (cc *CategoryController) CreateCategory(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
+	userID, ok := middlewares.CurrentUserID(c)
+	if !ok {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "Unauthorized"})
+		return
+	}
+
 	var category models.Category
 	if err := c.ShouldBindJSON(&category); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{
@@ -59,6 +74,7 @@ func (cc *CategoryController) CreateCategory(c *gin.Context) {
 		})
 		return
 	}
+	category.UserId = userID
 
 	res, err := cc.service.CreateCategory(ctx, category)
 	if err != nil {
@@ -88,12 +104,23 @@ func (cc *CategoryController) UpdateCategory(c *gin.Context) {
 		return
 	}
 
-	res, err := cc.service.UpdateCategory(ctx, c.Param("id"), input)
+	userID, ok := middlewares.CurrentUserID(c)
+	if !ok {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "Unauthorized"})
+		return
+	}
+
+	res, err := cc.service.UpdateCategory(ctx, userID, c.Param("id"), input)
 	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{
-			"error":   "Error to update category",
-			"message": err.Error(),
-		})
+		if errors.Is(err, services.ErrInvalidID) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		if errors.Is(err, services.ErrCategoryNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "Category not found"})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Error to update category"})
 		return
 	}
 
@@ -107,14 +134,22 @@ func (cc *CategoryController) DeleteCategory(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	id := c.Param("id")
+	userID, ok := middlewares.CurrentUserID(c)
+	if !ok {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "Unauthorized"})
+		return
+	}
 
-	_, err := cc.service.DeleteCategory(ctx, id)
-	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{
-			"error":   "Error to delete category",
-			"message": "Category not found",
-		})
+	if err := cc.service.DeleteCategory(ctx, userID, c.Param("id")); err != nil {
+		if errors.Is(err, services.ErrInvalidID) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		if errors.Is(err, services.ErrCategoryNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "Category not found"})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Error to delete category"})
 		return
 	}
 

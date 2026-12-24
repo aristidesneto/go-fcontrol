@@ -30,32 +30,17 @@ func (r *CategoryRepository) GetCategory(ctx context.Context, filter bson.M) ([]
 
 	categories := make([]models.Category, 0)
 	if err := cursor.All(ctx, &categories); err != nil {
-		return make([]models.Category, 0), err
+		return nil, err
 	}
 
 	return categories, nil
 }
 
-func (r *CategoryRepository) FindById(ctx context.Context, idStr string) (models.Category, error) {
-	objID, err := bson.ObjectIDFromHex(idStr)
-	if err != nil {
-		slog.Debug("Error to convert id to object id", "error", err)
-		return models.Category{}, err
-	}
-
-	filter := bson.M{"_id": objID}
-
-	slog.Info("Searching category by id", "filter", filter)
-	cursor := r.collection.FindOne(ctx, filter)
-
+// FindByIDAndUser retorna mongo.ErrNoDocuments quando a categoria não existe ou é de outro usuário.
+func (r *CategoryRepository) FindByIDAndUser(ctx context.Context, id, userID bson.ObjectID) (models.Category, error) {
 	var category models.Category
-	if err := cursor.Decode(&category); err != nil {
-		slog.Debug("Error to decode category", "error", err)
-		return models.Category{}, err
-	}
-
-	return category, nil
-
+	err := r.collection.FindOne(ctx, bson.M{"_id": id, "user_id": userID}).Decode(&category)
+	return category, err
 }
 
 func (r *CategoryRepository) CreateCategory(ctx context.Context, category models.Category) (*mongo.InsertOneResult, error) {
@@ -69,13 +54,8 @@ func (r *CategoryRepository) CreateCategory(ctx context.Context, category models
 	return res, nil
 }
 
-func (r *CategoryRepository) DeleteCategory(ctx context.Context, idStr string) (*mongo.DeleteResult, error) {
-	objID, err := bson.ObjectIDFromHex(idStr)
-	if err != nil {
-		return nil, err
-	}
-
-	filter := bson.M{"_id": objID}
+func (r *CategoryRepository) DeleteCategory(ctx context.Context, id, userID bson.ObjectID) (*mongo.DeleteResult, error) {
+	filter := bson.M{"_id": id, "user_id": userID}
 
 	slog.Debug("Deleting category by id", "filter", filter)
 	res, err := r.collection.DeleteOne(ctx, filter)
@@ -87,14 +67,8 @@ func (r *CategoryRepository) DeleteCategory(ctx context.Context, idStr string) (
 	return res, nil
 }
 
-func (r *CategoryRepository) UpdateCategory(ctx context.Context, idStr string, category models.Category) (*mongo.UpdateResult, error) {
-	objID, err := bson.ObjectIDFromHex(idStr)
-	if err != nil {
-		slog.Debug("Error to convert id to object id", "error", err)
-		return nil, err
-	}
-
-	filter := bson.M{"_id": objID}
+func (r *CategoryRepository) UpdateCategory(ctx context.Context, id, userID bson.ObjectID, category models.Category) (*mongo.UpdateResult, error) {
+	filter := bson.M{"_id": id, "user_id": userID}
 
 	update := bson.M{
 		"$set": bson.M{
