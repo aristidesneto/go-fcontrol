@@ -38,10 +38,10 @@ func (r *TransactionRepository) GetTransactions(ctx context.Context, filter bson
 	return transactions, nil
 }
 
-// FindTransactionByID retorna mongo.ErrNoDocuments quando não existe.
-func (r *TransactionRepository) FindTransactionByID(ctx context.Context, id bson.ObjectID) (models.Transaction, error) {
+// FindTransactionByID retorna mongo.ErrNoDocuments quando não existe ou é de outro usuário.
+func (r *TransactionRepository) FindTransactionByID(ctx context.Context, id, userID bson.ObjectID) (models.Transaction, error) {
 	var transaction models.Transaction
-	err := r.collection.FindOne(ctx, bson.M{"_id": id}).Decode(&transaction)
+	err := r.collection.FindOne(ctx, bson.M{"_id": id, "user_id": userID}).Decode(&transaction)
 	return transaction, err
 }
 
@@ -56,12 +56,17 @@ func (r *TransactionRepository) CreateTransaction(ctx context.Context, transacti
 	return res, nil
 }
 
-func (r *TransactionRepository) ReplaceTransaction(ctx context.Context, id bson.ObjectID, transaction models.Transaction) (*mongo.UpdateResult, error) {
+func (r *TransactionRepository) ReplaceTransaction(ctx context.Context, id, userID bson.ObjectID, transaction models.Transaction) (*mongo.UpdateResult, error) {
 	slog.Debug("Replacing transaction", "id", id)
-	return r.collection.ReplaceOne(ctx, bson.M{"_id": id}, transaction)
+	return r.collection.ReplaceOne(ctx, bson.M{"_id": id, "user_id": userID}, transaction)
 }
 
-func (r *TransactionRepository) DeleteTransaction(ctx context.Context, id bson.ObjectID) (*mongo.DeleteResult, error) {
+func (r *TransactionRepository) DeleteTransaction(ctx context.Context, id, userID bson.ObjectID) (*mongo.DeleteResult, error) {
 	slog.Debug("Deleting transaction", "id", id)
-	return r.collection.DeleteOne(ctx, bson.M{"_id": id})
+	return r.collection.DeleteOne(ctx, bson.M{"_id": id, "user_id": userID})
+}
+
+// CountByCreditCard conta os lançamentos do usuário vinculados ao cartão.
+func (r *TransactionRepository) CountByCreditCard(ctx context.Context, userID, cardID bson.ObjectID) (int64, error) {
+	return r.collection.CountDocuments(ctx, bson.M{"user_id": userID, "credit_card_id": cardID})
 }

@@ -70,14 +70,16 @@ func monthRange(month string, now time.Time) (time.Time, time.Time, error) {
 }
 
 type TransactionService struct {
-	repo         repositories.TransactionRepository
-	categoryRepo repositories.CategoryRepository
+	repo           repositories.TransactionRepository
+	categoryRepo   repositories.CategoryRepository
+	creditCardRepo repositories.CreditCardRepository
 }
 
 func NewTransactionService() *TransactionService {
 	return &TransactionService{
-		repo:         *repositories.NewTransactionRepository(),
-		categoryRepo: *repositories.NewCategoryRepository(),
+		repo:           *repositories.NewTransactionRepository(),
+		categoryRepo:   *repositories.NewCategoryRepository(),
+		creditCardRepo: *repositories.NewCreditCardRepository(),
 	}
 }
 
@@ -136,13 +138,13 @@ func (s *TransactionService) GetTransactions(ctx context.Context, f TransactionF
 	return s.repo.GetTransactions(ctx, filter)
 }
 
-func (s *TransactionService) GetTransactionByID(ctx context.Context, id string) (models.Transaction, error) {
+func (s *TransactionService) GetTransactionByID(ctx context.Context, userID bson.ObjectID, id string) (models.Transaction, error) {
 	oid, err := parseID("id", id)
 	if err != nil {
 		return models.Transaction{}, err
 	}
 
-	transaction, err := s.repo.FindTransactionByID(ctx, oid)
+	transaction, err := s.repo.FindTransactionByID(ctx, oid, userID)
 	if errors.Is(err, mongo.ErrNoDocuments) {
 		return models.Transaction{}, ErrTransactionNotFound
 	}
@@ -172,13 +174,13 @@ func (s *TransactionService) CreateTransaction(ctx context.Context, transaction 
 
 // UpdateTransaction substitui o lançamento inteiro (PUT). Datas de pagamento
 // das parcelas são preservadas quando a quantidade de parcelas não muda.
-func (s *TransactionService) UpdateTransaction(ctx context.Context, id string, input models.Transaction) (*models.Transaction, error) {
+func (s *TransactionService) UpdateTransaction(ctx context.Context, userID bson.ObjectID, id string, input models.Transaction) (*models.Transaction, error) {
 	oid, err := parseID("id", id)
 	if err != nil {
 		return nil, err
 	}
 
-	existing, err := s.repo.FindTransactionByID(ctx, oid)
+	existing, err := s.repo.FindTransactionByID(ctx, oid, userID)
 	if errors.Is(err, mongo.ErrNoDocuments) {
 		return nil, ErrTransactionNotFound
 	}
@@ -187,6 +189,7 @@ func (s *TransactionService) UpdateTransaction(ctx context.Context, id string, i
 	}
 
 	input.ID = oid
+	input.UserId = userID
 	input.CreatedAt = existing.CreatedAt
 	now := time.Now().UTC()
 	input.UpdatedAt = &now
@@ -197,7 +200,7 @@ func (s *TransactionService) UpdateTransaction(ctx context.Context, id string, i
 	input.Installments = buildSchedule(input, existing.Installments)
 	input.InstallmentCount = normalizeInstallmentCount(input.InstallmentCount)
 
-	res, err := s.repo.ReplaceTransaction(ctx, oid, input)
+	res, err := s.repo.ReplaceTransaction(ctx, oid, userID, input)
 	if err != nil {
 		return nil, err
 	}
@@ -208,13 +211,13 @@ func (s *TransactionService) UpdateTransaction(ctx context.Context, id string, i
 	return &input, nil
 }
 
-func (s *TransactionService) DeleteTransaction(ctx context.Context, id string) error {
+func (s *TransactionService) DeleteTransaction(ctx context.Context, userID bson.ObjectID, id string) error {
 	oid, err := parseID("id", id)
 	if err != nil {
 		return err
 	}
 
-	res, err := s.repo.DeleteTransaction(ctx, oid)
+	res, err := s.repo.DeleteTransaction(ctx, oid, userID)
 	if err != nil {
 		return err
 	}
@@ -258,17 +261,27 @@ func (s *TransactionService) validateTransaction(ctx context.Context, t models.T
 	if t.CategoryID.IsZero() {
 		add("category_id", "category_id is required")
 	} else {
-		category, err := s.categoryRepo.FindById(ctx, t.CategoryID.Hex())
+		category, err := s.categoryRepo.FindByIDAndUser(ctx, t.CategoryID, t.UserId)
 		switch {
 		case errors.Is(err, mongo.ErrNoDocuments):
 			add("category_id", "category not found")
 		case err != nil:
 			return err
-		case category.UserId != t.UserId:
-			add("category_id", "category belongs to another user")
 		case category.Type != string(t.Type):
 			add("category_id", "category type does not match transaction type")
 		}
+	}
+
+	if t.PaymentMethod == models.CreditCardPayment {
+		if t.CreditCardID.IsZero() {
+			add("credit_card_id", "credit_card_id is required for credit_card payments")
+		} else if _, err := s.creditCardRepo.FindByID(ctx, t.CreditCardID, t.UserId); errors.Is(err, mongo.ErrNoDocuments) {
+			add("credit_card_id", "credit card not found")
+		} else if err != nil {
+			return err
+		}
+	} else if !t.CreditCardID.IsZero() {
+		add("credit_card_id", "credit_card_id is only allowed with credit_card payment_method")
 	}
 
 	if len(fields) > 0 {

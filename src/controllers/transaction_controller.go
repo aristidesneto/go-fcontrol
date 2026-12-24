@@ -3,6 +3,7 @@ package controllers
 import (
 	"context"
 	"errors"
+	"go-fcontrol-api/src/middlewares"
 	"go-fcontrol-api/src/models"
 	"go-fcontrol-api/src/services"
 	"net/http"
@@ -27,8 +28,14 @@ func (cc *TransactionController) GetTransaction(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
+	userID, ok := middlewares.CurrentUserID(c)
+	if !ok {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "Unauthorized"})
+		return
+	}
+
 	filter := services.TransactionFilter{
-		UserID:     c.Query("user_id"),
+		UserID:     userID.Hex(),
 		CategoryID: c.Query("category_id"),
 		Type:       c.Query("type"),
 		Month:      c.Query("month"),
@@ -51,7 +58,13 @@ func (cc *TransactionController) GetTransactionByID(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	transaction, err := cc.service.GetTransactionByID(ctx, c.Param("id"))
+	userID, ok := middlewares.CurrentUserID(c)
+	if !ok {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "Unauthorized"})
+		return
+	}
+
+	transaction, err := cc.service.GetTransactionByID(ctx, userID, c.Param("id"))
 	if err != nil {
 		transactionError(c, err)
 		return
@@ -67,6 +80,12 @@ func (cc *TransactionController) CreateTransaction(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
+	userID, ok := middlewares.CurrentUserID(c)
+	if !ok {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "Unauthorized"})
+		return
+	}
+
 	var input models.Transaction
 	if err := c.ShouldBindJSON(&input); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{
@@ -75,6 +94,7 @@ func (cc *TransactionController) CreateTransaction(c *gin.Context) {
 		})
 		return
 	}
+	input.UserId = userID
 
 	res, err := cc.service.CreateTransaction(ctx, input)
 	if err != nil {
@@ -92,6 +112,12 @@ func (cc *TransactionController) UpdateTransaction(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
+	userID, ok := middlewares.CurrentUserID(c)
+	if !ok {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "Unauthorized"})
+		return
+	}
+
 	var input models.Transaction
 	if err := c.ShouldBindJSON(&input); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{
@@ -101,7 +127,7 @@ func (cc *TransactionController) UpdateTransaction(c *gin.Context) {
 		return
 	}
 
-	res, err := cc.service.UpdateTransaction(ctx, c.Param("id"), input)
+	res, err := cc.service.UpdateTransaction(ctx, userID, c.Param("id"), input)
 	if err != nil {
 		transactionError(c, err)
 		return
@@ -117,7 +143,13 @@ func (cc *TransactionController) DeleteTransaction(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	if err := cc.service.DeleteTransaction(ctx, c.Param("id")); err != nil {
+	userID, ok := middlewares.CurrentUserID(c)
+	if !ok {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "Unauthorized"})
+		return
+	}
+
+	if err := cc.service.DeleteTransaction(ctx, userID, c.Param("id")); err != nil {
 		transactionError(c, err)
 		return
 	}
