@@ -7,97 +7,270 @@ import (
 	"go-fcontrol-api/src/models"
 	"go-fcontrol-api/src/repositories"
 	"log/slog"
+	"math"
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
 )
 
+// maxInstallments limita o número de parcelas geradas por lançamento (30 anos).
+const maxInstallments = 360
+
+var (
+	ErrInvalidID           = errors.New("invalid id")
+	ErrTransactionNotFound = errors.New("transaction not found")
+)
+
+type FieldError struct {
+	Field   string `json:"field"`
+	Message string `json:"message"`
+}
+
+type ValidationError struct {
+	Fields []FieldError
+}
+
+func (e *ValidationError) Error() string {
+	return "validation failed"
+}
+
+type TransactionFilter struct {
+	UserID     string
+	CategoryID string
+	Type       string
+}
+
 type TransactionService struct {
-	repo repositories.TransactionRepository
+	repo         repositories.TransactionRepository
+	categoryRepo repositories.CategoryRepository
 }
 
 func NewTransactionService() *TransactionService {
 	return &TransactionService{
-		repo: *repositories.NewTransactionRepository(),
+		repo:         *repositories.NewTransactionRepository(),
+		categoryRepo: *repositories.NewCategoryRepository(),
 	}
 }
 
-func (s *TransactionService) GetTransactions(ctx context.Context, queryParam models.Transaction) ([]models.Transaction, error) {
+func (s *TransactionService) GetTransactions(ctx context.Context, f TransactionFilter) ([]models.Transaction, error) {
 	filter := bson.M{}
 
-	// if queryParam.Name != "" {
-	// 	filter = bson.M{
-	// 		"$and": bson.A{
-	// 			bson.M{"name": bson.M{"$regex": queryParam.Name, "$options": "i"}},
-	// 		},
-	// 	}
-	// }
+	if f.UserID != "" {
+		id, err := parseID("user_id", f.UserID)
+		if err != nil {
+			return nil, err
+		}
+		filter["user_id"] = id
+	}
+	if f.CategoryID != "" {
+		id, err := parseID("category_id", f.CategoryID)
+		if err != nil {
+			return nil, err
+		}
+		filter["category_id"] = id
+	}
+	if f.Type != "" {
+		filter["type"] = f.Type
+	}
 
 	return s.repo.GetTransactions(ctx, filter)
 }
 
+func (s *TransactionService) GetTransactionByID(ctx context.Context, id string) (models.Transaction, error) {
+	oid, err := parseID("id", id)
+	if err != nil {
+		return models.Transaction{}, err
+	}
+
+	transaction, err := s.repo.FindTransactionByID(ctx, oid)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return models.Transaction{}, ErrTransactionNotFound
+	}
+	return transaction, err
+}
+
 func (s *TransactionService) CreateTransaction(ctx context.Context, transaction models.Transaction) (*models.Transaction, error) {
-	// 1. Validação básica
-	if transaction.UserId.IsZero() {
-		return nil, errors.New("user_id is required")
+	transaction.ID = bson.ObjectID{}
+	transaction.CreatedAt = time.Now().UTC()
+	transaction.UpdatedAt = nil
+
+	if err := s.validateTransaction(ctx, transaction); err != nil {
+		return nil, err
 	}
-	if transaction.Amount <= 0 {
-		return nil, errors.New("amount must be greater than zero")
-	}
-	if transaction.PaymentMethod == "" {
-		return nil, errors.New("payment_method is required")
-	}
-
-	// 2. Pagamento e parcelas
-	if transaction.PaymentMethod == "cash" && transaction.InstallmentCount > 1 {
-		return nil, errors.New("cash payments cannot have installments")
-	}
-
-	// Se houver parcelas, calcula os valores e datas
-	if transaction.InstallmentCount > 1 {
-
-		if transaction.DueDate == nil {
-			return nil, errors.New("due_date is required")
-		}
-
-		// Define a data base para as parcelas
-		baseDate := *transaction.DueDate
-
-		amountPerInstallment := transaction.Amount / float64(transaction.InstallmentCount)
-		installments := make([]models.Installment, transaction.InstallmentCount)
-
-		parcelas := gerarParcelas(baseDate, transaction.InstallmentCount)
-
-		for i, p := range parcelas {
-			fmt.Printf("Parcela %02d: %s\n", i+1, p.Format("2006-01-02"))
-			installments[i] = models.Installment{
-				Number:   i + 1,
-				Amount:   amountPerInstallment,
-				DueDate:  p,
-				PaidDate: nil,
-			}
-		}
-
-		transaction.Installments = installments
-	}
-
-	// 3. Recorrência
-	// if transaction.IsRecurring {
-	// 	if transaction.RecurrenceRule == nil {
-	// 		return nil, errors.New("recurrence rule is required")
-	// 	}
-	// 	// apenas salva a regra, não gera todas no banco
-	// }
+	transaction.Installments = buildSchedule(transaction, nil)
+	transaction.InstallmentCount = normalizeInstallmentCount(transaction.InstallmentCount)
 
 	res, err := s.repo.CreateTransaction(ctx, transaction)
 	if err != nil {
 		return nil, err
 	}
-	slog.Info("Trsanction created", "id", res.InsertedID)
+	slog.Info("Transaction created", "id", res.InsertedID)
 
 	transaction.ID = res.InsertedID.(bson.ObjectID)
-
 	return &transaction, nil
+}
+
+// UpdateTransaction substitui o lançamento inteiro (PUT). Datas de pagamento
+// das parcelas são preservadas quando a quantidade de parcelas não muda.
+func (s *TransactionService) UpdateTransaction(ctx context.Context, id string, input models.Transaction) (*models.Transaction, error) {
+	oid, err := parseID("id", id)
+	if err != nil {
+		return nil, err
+	}
+
+	existing, err := s.repo.FindTransactionByID(ctx, oid)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return nil, ErrTransactionNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	input.ID = oid
+	input.CreatedAt = existing.CreatedAt
+	now := time.Now().UTC()
+	input.UpdatedAt = &now
+
+	if err := s.validateTransaction(ctx, input); err != nil {
+		return nil, err
+	}
+	input.Installments = buildSchedule(input, existing.Installments)
+	input.InstallmentCount = normalizeInstallmentCount(input.InstallmentCount)
+
+	res, err := s.repo.ReplaceTransaction(ctx, oid, input)
+	if err != nil {
+		return nil, err
+	}
+	if res.MatchedCount == 0 {
+		return nil, ErrTransactionNotFound
+	}
+
+	return &input, nil
+}
+
+func (s *TransactionService) DeleteTransaction(ctx context.Context, id string) error {
+	oid, err := parseID("id", id)
+	if err != nil {
+		return err
+	}
+
+	res, err := s.repo.DeleteTransaction(ctx, oid)
+	if err != nil {
+		return err
+	}
+	if res.DeletedCount == 0 {
+		return ErrTransactionNotFound
+	}
+	return nil
+}
+
+func (s *TransactionService) validateTransaction(ctx context.Context, t models.Transaction) error {
+	var fields []FieldError
+	add := func(field, message string) {
+		fields = append(fields, FieldError{Field: field, Message: message})
+	}
+
+	if t.UserId.IsZero() {
+		add("user_id", "user_id is required")
+	}
+	if t.Type != models.IncomeTransaction && t.Type != models.ExpenseTransaction {
+		add("type", "type must be income or expense")
+	}
+	if t.Amount <= 0 {
+		add("amount", "amount must be greater than zero")
+	}
+	if !isValidPaymentMethod(t.PaymentMethod) {
+		add("payment_method", "payment_method is invalid")
+	}
+	if t.TransactionDate.IsZero() {
+		add("transaction_date", "transaction_date is required")
+	}
+	if t.DueDate.IsZero() {
+		add("due_date", "due_date is required")
+	}
+	if t.InstallmentCount < 0 || t.InstallmentCount > maxInstallments {
+		add("installment_count", fmt.Sprintf("installment_count must be between 0 and %d", maxInstallments))
+	}
+	if t.InstallmentCount > 1 && t.PaymentMethod == models.CashPayment {
+		add("installment_count", "cash payments cannot have installments")
+	}
+
+	if t.CategoryID.IsZero() {
+		add("category_id", "category_id is required")
+	} else {
+		category, err := s.categoryRepo.FindById(ctx, t.CategoryID.Hex())
+		switch {
+		case errors.Is(err, mongo.ErrNoDocuments):
+			add("category_id", "category not found")
+		case err != nil:
+			return err
+		case category.UserId != t.UserId:
+			add("category_id", "category belongs to another user")
+		case category.Type != string(t.Type):
+			add("category_id", "category type does not match transaction type")
+		}
+	}
+
+	if len(fields) > 0 {
+		return &ValidationError{Fields: fields}
+	}
+	return nil
+}
+
+// buildSchedule gera as parcelas de um lançamento. Sem parcelamento retorna nil.
+// O valor é dividido em centavos; a diferença de arredondamento vai para a última parcela.
+func buildSchedule(t models.Transaction, previous []models.Installment) []models.Installment {
+	count := t.InstallmentCount
+	if count <= 1 {
+		return nil
+	}
+
+	totalCents := int64(math.Round(t.Amount * 100))
+	baseCents := totalCents / int64(count)
+	remainder := totalCents - baseCents*int64(count)
+
+	installments := make([]models.Installment, count)
+	for i := range installments {
+		cents := baseCents
+		if i == count-1 {
+			cents += remainder
+		}
+
+		installments[i] = models.Installment{
+			Number:  i + 1,
+			DueDate: addMonthsEndOfMonth(t.DueDate, i),
+			Amount:  float64(cents) / 100,
+		}
+		if len(previous) == count {
+			installments[i].PaidDate = previous[i].PaidDate
+		}
+	}
+
+	return installments
+}
+
+func normalizeInstallmentCount(count int) int {
+	if count <= 1 {
+		return 0
+	}
+	return count
+}
+
+func isValidPaymentMethod(m models.PaymentMethod) bool {
+	switch m {
+	case models.CashPayment, models.BankTransfer, models.CreditCardPayment, models.DebitCardPayment, models.PixPayment:
+		return true
+	}
+	return false
+}
+
+func parseID(field, value string) (bson.ObjectID, error) {
+	id, err := bson.ObjectIDFromHex(value)
+	if err != nil {
+		return bson.ObjectID{}, fmt.Errorf("%w: %s", ErrInvalidID, field)
+	}
+	return id, nil
 }
 
 // Função que soma meses respeitando fim de mês
@@ -114,13 +287,4 @@ func addMonthsEndOfMonth(t time.Time, months int) time.Time {
 	}
 
 	return newDate
-}
-
-// Gera as parcelas
-func gerarParcelas(inicio time.Time, qtd int) []time.Time {
-	parcelas := make([]time.Time, qtd)
-	for i := range parcelas {
-		parcelas[i] = addMonthsEndOfMonth(inicio, i)
-	}
-	return parcelas
 }

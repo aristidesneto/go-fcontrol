@@ -8,6 +8,7 @@ import (
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
 
 type TransactionRepository struct {
@@ -22,18 +23,26 @@ func NewTransactionRepository() *TransactionRepository {
 
 func (r *TransactionRepository) GetTransactions(ctx context.Context, filter bson.M) ([]models.Transaction, error) {
 	slog.Debug("Searching transactions", "filter", filter)
-	cursor, err := r.collection.Find(ctx, filter)
+	opts := options.Find().SetSort(bson.D{{Key: "transaction_date", Value: -1}})
+	cursor, err := r.collection.Find(ctx, filter, opts)
 	if err != nil {
 		return nil, err
 	}
 	defer cursor.Close(ctx)
 
-	users := make([]models.Transaction, 0)
-	if err := cursor.All(ctx, &users); err != nil {
-		return make([]models.Transaction, 0), err
+	transactions := make([]models.Transaction, 0)
+	if err := cursor.All(ctx, &transactions); err != nil {
+		return nil, err
 	}
 
-	return users, nil
+	return transactions, nil
+}
+
+// FindTransactionByID retorna mongo.ErrNoDocuments quando não existe.
+func (r *TransactionRepository) FindTransactionByID(ctx context.Context, id bson.ObjectID) (models.Transaction, error) {
+	var transaction models.Transaction
+	err := r.collection.FindOne(ctx, bson.M{"_id": id}).Decode(&transaction)
+	return transaction, err
 }
 
 func (r *TransactionRepository) CreateTransaction(ctx context.Context, transaction models.Transaction) (*mongo.InsertOneResult, error) {
@@ -45,4 +54,14 @@ func (r *TransactionRepository) CreateTransaction(ctx context.Context, transacti
 	}
 
 	return res, nil
+}
+
+func (r *TransactionRepository) ReplaceTransaction(ctx context.Context, id bson.ObjectID, transaction models.Transaction) (*mongo.UpdateResult, error) {
+	slog.Debug("Replacing transaction", "id", id)
+	return r.collection.ReplaceOne(ctx, bson.M{"_id": id}, transaction)
+}
+
+func (r *TransactionRepository) DeleteTransaction(ctx context.Context, id bson.ObjectID) (*mongo.DeleteResult, error) {
+	slog.Debug("Deleting transaction", "id", id)
+	return r.collection.DeleteOne(ctx, bson.M{"_id": id})
 }

@@ -19,7 +19,10 @@ func InitRouter(router *gin.Engine) {
 	expense := router.Group("/transaction")
 	{
 		expense.GET("", transactionController.GetTransaction)
+		expense.GET("/:id", transactionController.GetTransactionByID)
 		expense.POST("", transactionController.CreateTransaction)
+		expense.PUT("/:id", transactionController.UpdateTransaction)
+		expense.DELETE("/:id", transactionController.DeleteTransaction)
 	}
 
 	// Users
