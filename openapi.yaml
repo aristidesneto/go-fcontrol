@@ -1,0 +1,576 @@
+openapi: 3.0.3
+info:
+  title: FControl API
+  version: 0.1.0
+  description: |
+    API REST do sistema de controle financeiro (backend Go + Gin + MongoDB).
+
+    Este contrato descreve o comportamento atual do código.
+    Ainda não há autenticação: `user_id` é informado pelo cliente e não é validado
+    contra um token. Não usar em produção sem autenticação.
+servers:
+  - url: http://localhost:8080
+    description: Fcontrol API local
+tags:
+  - name: Transaction
+    description: Lançamentos de receita e despesa
+  - name: Category
+    description: Categorias de lançamentos
+  - name: User
+    description: Usuários
+paths:
+  /:
+    get:
+      tags: [Health]
+      summary: Mensagem de boas-vindas
+      operationId: root
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message:
+                    type: string
+                    example: Welcome to FControl API 2
+
+  /transaction:
+    get:
+      tags: [Transaction]
+      summary: Lista lançamentos
+      description: Filtros opcionais por igualdade. Sem filtros, retorna todos os lançamentos.
+      operationId: listTransactions
+      parameters:
+        - name: user_id
+          in: query
+          required: false
+          schema:
+            type: string
+            example: 6b2d2dc2f26834af187443d0
+        - name: category_id
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: type
+          in: query
+          required: false
+          schema:
+            $ref: "#/components/schemas/TransactionType"
+      responses:
+        "200":
+          description: Lista de lançamentos
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TransactionListResponse"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    post:
+      tags: [Transaction]
+      summary: Cria lançamento
+      description: |
+        Cria uma receita ou despesa. Se `installment_count` for maior que 1, o servidor
+        gera o array `installments` com os valores em centavos (diferença de arredondamento
+        na última parcela) e vencimentos mensais a partir de `due_date`.
+        Dinheiro (`cash`) não aceita parcelas.
+      operationId: createTransaction
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TransactionInput"
+            examples:
+              avista:
+                summary: Despesa à vista
+                value:
+                  user_id: 6b2d2dc2f26834af187443d0
+                  category_id: 6b2d2dc2f26834af187443d1
+                  type: expense
+                  amount: 80
+                  description: Mercado
+                  notes: ""
+                  payment_method: pix
+                  transaction_date: "2026-12-24T12:00:00Z"
+                  due_date: "2026-12-24T12:00:00Z"
+              parcelado:
+                summary: Despesa parcelada em 3x
+                value:
+                  user_id: 6b2d2dc2f26834af187443d0
+                  category_id: 6b2d2dc2f26834af187443d1
+                  type: expense
+                  amount: 100
+                  description: Notebook
+                  payment_method: credit_card
+                  transaction_date: "2026-12-24T12:00:00Z"
+                  due_date: "2026-12-31T12:00:00Z"
+                  installment_count: 3
+      responses:
+        "201":
+          description: Lançamento criado
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message:
+                    type: string
+                    example: Transaction created successfully
+                  data:
+                    $ref: "#/components/schemas/Transaction"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /transaction/{id}:
+    parameters:
+      - $ref: "#/components/parameters/TransactionId"
+    get:
+      tags: [Transaction]
+      summary: Busca lançamento por id
+      operationId: getTransactionById
+      responses:
+        "200":
+          description: Lançamento encontrado
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message:
+                    type: string
+                  data:
+                    $ref: "#/components/schemas/Transaction"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    put:
+      tags: [Transaction]
+      summary: Atualiza lançamento
+      description: |
+        Substitui os campos editáveis do lançamento. As parcelas são recalculadas
+        a partir do novo `amount` e `installment_count`. Use `installment_count: 0`
+        para lançamento à vista.
+      operationId: updateTransaction
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TransactionInput"
+      responses:
+        "200":
+          description: Lançamento atualizado
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message:
+                    type: string
+                  data:
+                    $ref: "#/components/schemas/Transaction"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    delete:
+      tags: [Transaction]
+      summary: Remove lançamento
+      operationId: deleteTransaction
+      responses:
+        "204":
+          description: Removido (sem corpo)
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /category/all:
+    get:
+      tags: [Category]
+      summary: Lista todas as categorias
+      description: Sem paginação. Retorna todas as categorias cadastradas.
+      operationId: listCategories
+      responses:
+        "200":
+          description: Lista de categorias
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message:
+                    type: string
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Category"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /category:
+    post:
+      tags: [Category]
+      summary: Cria categoria
+      operationId: createCategory
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CategoryInput"
+            example:
+              user_id: 6b2d2dc2f26834af187443d0
+              name: Alimentação
+              color: "#22c55e"
+              type: expense
+      responses:
+        "200":
+          description: Categoria criada
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message:
+                    type: string
+                  data:
+                    $ref: "#/components/schemas/Category"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /category/{id}:
+    parameters:
+      - $ref: "#/components/parameters/CategoryId"
+    put:
+      tags: [Category]
+      summary: Atualiza categoria
+      operationId: updateCategory
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CategoryInput"
+      responses:
+        "200":
+          description: Categoria atualizada
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message:
+                    type: string
+                  data:
+                    $ref: "#/components/schemas/Category"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    delete:
+      tags: [Category]
+      summary: Remove categoria
+      operationId: deleteCategory
+      responses:
+        "204":
+          description: Removida (sem corpo)
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /user:
+    get:
+      tags: [User]
+      summary: Lista usuários
+      description: Retorna usuários sem senha.
+      operationId: listUsers
+      responses:
+        "200":
+          description: Lista de usuários
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message:
+                    type: string
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/UserResponse"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    post:
+      tags: [User]
+      summary: Cria usuário
+      description: |
+        Atenção: a senha ainda é gravada sem hash. Corrigir antes de uso real.
+      operationId: createUser
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UserInput"
+            example:
+              name: Aristides
+              email: aristides@example.com
+              password: senha-forte-123
+      responses:
+        "201":
+          description: Usuário criado
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message:
+                    type: string
+                  data:
+                    $ref: "#/components/schemas/UserResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+components:
+  parameters:
+    TransactionId:
+      name: id
+      in: path
+      required: true
+      description: ObjectID do lançamento (24 caracteres hexadecimais)
+      schema:
+        type: string
+        pattern: "^[a-f0-9]{24}$"
+        example: 6b2d2dc2f26834af187443d3
+    CategoryId:
+      name: id
+      in: path
+      required: true
+      description: ObjectID da categoria (24 caracteres hexadecimais)
+      schema:
+        type: string
+        pattern: "^[a-f0-9]{24}$"
+        example: 6b2d2dc2f26834af187443d1
+
+  schemas:
+    TransactionType:
+      type: string
+      enum: [income, expense]
+      description: |
+        Receita (`income`) ou despesa (`expense`). O código também define `transfer`,
+        mas a validação atual aceita apenas `income` e `expense`.
+    PaymentMethod:
+      type: string
+      enum: [cash, bank_transfer, credit_card, debit_card, pix]
+    TransactionInput:
+      type: object
+      required: [user_id, category_id, type, amount, description, payment_method, transaction_date, due_date]
+      properties:
+        user_id:
+          type: string
+          description: ObjectID do dono do lançamento
+        category_id:
+          type: string
+          description: ObjectID de categoria existente, do mesmo usuário e do mesmo tipo do lançamento
+        type:
+          $ref: "#/components/schemas/TransactionType"
+        amount:
+          type: number
+          format: double
+          exclusiveMinimum: 0
+          description: Valor total. Maior que zero.
+        description:
+          type: string
+        notes:
+          type: string
+        payment_method:
+          $ref: "#/components/schemas/PaymentMethod"
+        transaction_date:
+          type: string
+          format: date-time
+          description: Data do fato gerador (RFC 3339)
+        due_date:
+          type: string
+          format: date-time
+          description: Data de vencimento; é a data da 1ª parcela quando parcelado
+        installment_count:
+          type: integer
+          minimum: 0
+          maximum: 360
+          description: Número de parcelas. 0 ou 1 é pagamento único. Não permitido para `cash`.
+        is_recurring:
+          type: boolean
+        recurrence_end:
+          type: string
+          format: date-time
+          nullable: true
+        paid:
+          type: string
+          format: date-time
+          nullable: true
+          description: Data de pagamento
+    Installment:
+      type: object
+      properties:
+        number:
+          type: integer
+          example: 1
+        due_date:
+          type: string
+          format: date-time
+        amount:
+          type: number
+          format: double
+          example: 33.33
+        paid_date:
+          type: string
+          format: date-time
+          nullable: true
+    Transaction:
+      allOf:
+        - $ref: "#/components/schemas/TransactionInput"
+        - type: object
+          properties:
+            id:
+              type: string
+              example: 6b2d2dc2f26834af187443d3
+            installments:
+              type: array
+              items:
+                $ref: "#/components/schemas/Installment"
+              description: Gerado pelo servidor
+            created_at:
+              type: string
+              format: date-time
+            updated_at:
+              type: string
+              format: date-time
+              nullable: true
+    TransactionListResponse:
+      type: object
+      properties:
+        message:
+          type: string
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/Transaction"
+    CategoryInput:
+      type: object
+      properties:
+        user_id:
+          type: string
+        name:
+          type: string
+        color:
+          type: string
+          example: "#22c55e"
+        type:
+          $ref: "#/components/schemas/TransactionType"
+    Category:
+      allOf:
+        - $ref: "#/components/schemas/CategoryInput"
+        - type: object
+          properties:
+            id:
+              type: string
+              example: 6b2d2dc2f26834af187443d1
+    UserInput:
+      type: object
+      required: [name, email, password]
+      properties:
+        name:
+          type: string
+        email:
+          type: string
+          format: email
+        password:
+          type: string
+          format: password
+          writeOnly: true
+    UserResponse:
+      type: object
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        email:
+          type: string
+          format: email
+    ErrorResponse:
+      type: object
+      properties:
+        error:
+          type: string
+    FieldError:
+      type: object
+      properties:
+        field:
+          type: string
+          example: category_id
+        message:
+          type: string
+          example: category type does not match transaction type
+    ValidationErrorResponse:
+      type: object
+      properties:
+        error:
+          type: string
+          example: Validation failed
+        fields:
+          type: array
+          items:
+            $ref: "#/components/schemas/FieldError"
+
+  responses:
+    BadRequest:
+      description: Requisição inválida (JSON malformado, id inválido)
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    NotFound:
+      description: Recurso não encontrado
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    ValidationError:
+      description: Erro de regra de negócio, com erro por campo
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ValidationErrorResponse"
+    InternalError:
+      description: Erro interno
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
