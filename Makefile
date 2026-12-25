@@ -20,3 +20,7 @@ down:
 logs:
 	@echo "${GREEN}Mostrando os logs...${NC}"
 	docker compose logs -f
+
+sync-bruno-openapi:
+	@echo "${GREEN}Sincronizando com o Bruno OpenAPI...${NC}"
+	npx @brpaz/bruno-openapi-sync sync --spec ./openapi.yaml --output /home/aristides/Documentos/bruno/FControl-API
