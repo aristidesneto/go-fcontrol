@@ -34,10 +34,11 @@ const (
 // )
 
 type Installment struct {
-	Number   int        `form:"number" bson:"number" json:"number"`                              // Nº da parcela (1, 2, 3...)
-	DueDate  time.Time  `form:"due_date" bson:"due_date" json:"due_date"`                        // Data de vencimento
-	Amount   float64    `form:"amount" bson:"amount" json:"amount"`                              // Valor da parcela
-	PaidDate *time.Time `form:"paid_date" bson:"paid_date,omitempty" json:"paid_date,omitempty"` // Data em que foi paga (se houver)
+	Number       int        `form:"number" bson:"number" json:"number"`                                          // Nº da parcela (1, 2, 3...)
+	DueDate      time.Time  `form:"due_date" bson:"due_date" json:"due_date"`                                    // Data de vencimento
+	Amount       float64    `form:"amount" bson:"amount" json:"amount"`                                          // Valor da parcela
+	PaidDate     *time.Time `form:"paid_date" bson:"paid_date,omitempty" json:"paid_date,omitempty"`             // Data em que foi paga (se houver)
+	InvoiceMonth string     `form:"invoice_month" bson:"invoice_month,omitempty" json:"invoice_month,omitempty"` // Fatura (YYYY-MM) da parcela; só com cartão
 }
 
 type Transaction struct {
@@ -46,6 +47,8 @@ type Transaction struct {
 	CategoryID bson.ObjectID `form:"category_id" bson:"category_id" json:"category_id"`
 	// Cartão usado quando payment_method é credit_card
 	CreditCardID bson.ObjectID `form:"credit_card_id" bson:"credit_card_id,omitempty" json:"credit_card_id,omitempty"`
+	// Mês de vencimento da fatura (YYYY-MM) do lançamento com cartão; opcional, sem ele é calculado pela data da compra
+	InvoiceMonth string `form:"invoice_month" bson:"invoice_month,omitempty" json:"invoice_month,omitempty"`
 
 	Type            TransactionType `form:"type" bson:"type" json:"type"`                                     // Receita ou despesa
 	Amount          float64         `form:"amount" bson:"amount" json:"amount"`                               // Valor total

@@ -1,6 +1,6 @@
 openapi: 3.0.3
 info:
-  title: FControl API
+  title: FControl-API
   version: 0.1.0
   description: |
     API REST do sistema de controle financeiro (backend Go + Gin + MongoDB).
@@ -170,8 +170,10 @@ paths:
           required: false
           description: |
             Mês no formato `YYYY-MM`. Padrão é o mês atual.
-            Lançamento parcelado entra no mês que contém o vencimento de alguma parcela. A resposta sempre traz todas as parcelas do lançamento.
-            Lançamento sem parcelas entra pelo `transaction_date`.
+            Lançamento com cartão (`credit_card`) entra no mês do vencimento da fatura (`invoice_month`). Cada parcela entra na fatura dela.
+            Demais lançamentos parcelados entram no mês que contém o vencimento de alguma parcela.
+            Demais lançamentos sem parcelas entram pelo `transaction_date`.
+            A resposta sempre traz todas as parcelas do lançamento.
           schema:
             type: string
             pattern: "^[0-9]{4}-(0[1-9]|1[0-2])$"
@@ -205,6 +207,12 @@ paths:
         na última parcela) e vencimentos mensais a partir de `due_date`.
         Dinheiro (`cash`) não aceita parcelas.
         Com `payment_method: credit_card`, `credit_card_id` é obrigatório e deve ser um cartão do mesmo usuário.
+        Nesse caso o servidor calcula `due_date` pelo `due_day` do cartão no mês da fatura e ignora o `due_date` enviado.
+        `invoice_month` (`YYYY-MM`) é o mês de vencimento da fatura: se enviado, é usado como 1ª parcela (lançamento retroativo).
+        Se omitido, a fatura é a que vence após o fechamento da data da compra: compra no dia do `closing_day` ou depois
+        vai para a fatura seguinte; o vencimento cai em `due_day` no mesmo mês do fechamento se `due_day` for maior que
+        `closing_day`, senão no mês seguinte. Dia inexistente no mês (ex.: 31 em fevereiro) usa o último dia do mês.
+        Cada parcela `i` vence no `due_day` do mês `invoice_month + (i - 1)` e recebe essa fatura (`invoice_month` da parcela).
         Com qualquer outra forma de pagamento, `credit_card_id` é rejeitado.
       operationId: createTransaction
       requestBody:
@@ -289,6 +297,8 @@ paths:
         Substitui os campos editáveis do lançamento. As parcelas são recalculadas
         a partir do novo `amount` e `installment_count`. Use `installment_count: 0`
         para lançamento à vista.
+        Com `credit_card`, `invoice_month` e vencimentos são recalculados pela regra do cartão
+        (ver `POST /transaction`). Envie `invoice_month` para manter uma fatura retroativa; omitido, a fatura é recalculada pela data da compra.
       operationId: updateTransaction
       requestBody:
         required: true
@@ -668,7 +678,7 @@ components:
       enum: [cash, bank_transfer, credit_card, debit_card, pix]
     TransactionInput:
       type: object
-      required: [category_id, type, amount, description, payment_method, transaction_date, due_date]
+      required: [category_id, type, amount, description, payment_method, transaction_date]
       properties:
         category_id:
           type: string
@@ -689,6 +699,14 @@ components:
         credit_card_id:
           type: string
           description: ObjectID do cartão (`/credit-card`). Obrigatório com `credit_card`, proibido nas demais formas de pagamento.
+        invoice_month:
+          type: string
+          pattern: "^[0-9]{4}-(0[1-9]|1[0-2])$"
+          example: "2026-11"
+          description: |
+            Mês de vencimento da fatura (`YYYY-MM`) do lançamento com cartão. Opcional; permite lançar despesas retroativas.
+            Ex.: `2026-11` vence no `due_day` de novembro/2026. Sem o campo, o servidor usa a fatura da data da compra.
+            Ignorado (removido) nas demais formas de pagamento.
         transaction_date:
           type: string
           format: date-time
@@ -696,7 +714,9 @@ components:
         due_date:
           type: string
           format: date-time
-          description: Data de vencimento; é a data da 1ª parcela quando parcelado
+          description: |
+            Data de vencimento; é a data da 1ª parcela quando parcelado. Obrigatória exceto com `credit_card`,
+            onde é calculada pelo servidor a partir do cartão.
         installment_count:
           type: integer
           minimum: 0
@@ -730,6 +750,11 @@ components:
           type: string
           format: date-time
           nullable: true
+        invoice_month:
+          type: string
+          pattern: "^[0-9]{4}-(0[1-9]|1[0-2])$"
+          example: "2027-01"
+          description: Fatura (mês de vencimento) da parcela. Presente somente em lançamentos com cartão. Gerado pelo servidor.
     Transaction:
       allOf:
         - $ref: "#/components/schemas/TransactionInput"
@@ -738,6 +763,11 @@ components:
             id:
               type: string
               example: 6b2d2dc2f26834af187443d3
+            invoice_month:
+              type: string
+              pattern: "^[0-9]{4}-(0[1-9]|1[0-2])$"
+              nullable: true
+              description: Fatura (mês de vencimento) do lançamento com cartão. Gerado pelo servidor a partir de `invoice_month` enviado ou da data da compra.
             installments:
               type: array
               items:

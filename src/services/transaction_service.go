@@ -109,11 +109,15 @@ func (s *TransactionService) GetTransactions(ctx context.Context, f TransactionF
 	if err != nil {
 		add("month", "month must be in format YYYY-MM")
 	} else {
-		// Parcelado: o mês vale pelo vencimento de alguma parcela.
-		// Não parcelado: vale pela data do lançamento.
+		// Cartão: vale pela fatura (parcela ou lançamento único).
+		// Demais parcelados: vale pelo vencimento da parcela.
+		// Demais sem parcelas: vale pela data do lançamento.
+		month := start.Format("2006-01")
 		filter["$or"] = bson.A{
-			bson.M{"installments": bson.M{"$elemMatch": bson.M{"due_date": bson.M{"$gte": start, "$lt": end}}}},
-			bson.M{"installments.0": bson.M{"$exists": false}, "transaction_date": bson.M{"$gte": start, "$lt": end}},
+			bson.M{"installments": bson.M{"$elemMatch": bson.M{"invoice_month": month}}},
+			bson.M{"installments": bson.M{"$elemMatch": bson.M{"invoice_month": bson.M{"$exists": false}, "due_date": bson.M{"$gte": start, "$lt": end}}}},
+			bson.M{"installments.0": bson.M{"$exists": false}, "invoice_month": month},
+			bson.M{"installments.0": bson.M{"$exists": false}, "invoice_month": bson.M{"$exists": false}, "transaction_date": bson.M{"$gte": start, "$lt": end}},
 		}
 	}
 
@@ -159,7 +163,11 @@ func (s *TransactionService) CreateTransaction(ctx context.Context, transaction 
 	if err := s.validateTransaction(ctx, transaction); err != nil {
 		return nil, err
 	}
-	transaction.Installments = buildSchedule(transaction, nil)
+	invoice, err := s.applyCreditCard(ctx, &transaction)
+	if err != nil {
+		return nil, err
+	}
+	transaction.Installments = buildSchedule(transaction, invoice, nil)
 	transaction.InstallmentCount = normalizeInstallmentCount(transaction.InstallmentCount)
 
 	res, err := s.repo.CreateTransaction(ctx, transaction)
@@ -197,7 +205,11 @@ func (s *TransactionService) UpdateTransaction(ctx context.Context, userID bson.
 	if err := s.validateTransaction(ctx, input); err != nil {
 		return nil, err
 	}
-	input.Installments = buildSchedule(input, existing.Installments)
+	invoice, err := s.applyCreditCard(ctx, &input)
+	if err != nil {
+		return nil, err
+	}
+	input.Installments = buildSchedule(input, invoice, existing.Installments)
 	input.InstallmentCount = normalizeInstallmentCount(input.InstallmentCount)
 
 	res, err := s.repo.ReplaceTransaction(ctx, oid, userID, input)
@@ -248,7 +260,7 @@ func (s *TransactionService) validateTransaction(ctx context.Context, t models.T
 	if t.TransactionDate.IsZero() {
 		add("transaction_date", "transaction_date is required")
 	}
-	if t.DueDate.IsZero() {
+	if t.DueDate.IsZero() && t.PaymentMethod != models.CreditCardPayment {
 		add("due_date", "due_date is required")
 	}
 	if t.InstallmentCount < 0 || t.InstallmentCount > maxInstallments {
@@ -275,10 +287,6 @@ func (s *TransactionService) validateTransaction(ctx context.Context, t models.T
 	if t.PaymentMethod == models.CreditCardPayment {
 		if t.CreditCardID.IsZero() {
 			add("credit_card_id", "credit_card_id is required for credit_card payments")
-		} else if _, err := s.creditCardRepo.FindByID(ctx, t.CreditCardID, t.UserId); errors.Is(err, mongo.ErrNoDocuments) {
-			add("credit_card_id", "credit card not found")
-		} else if err != nil {
-			return err
 		}
 	} else if !t.CreditCardID.IsZero() {
 		add("credit_card_id", "credit_card_id is only allowed with credit_card payment_method")
@@ -290,9 +298,50 @@ func (s *TransactionService) validateTransaction(ctx context.Context, t models.T
 	return nil
 }
 
+// cardInvoice é a fatura do lançamento com cartão: cartão e mês de vencimento da 1ª parcela (dia 1, UTC).
+type cardInvoice struct {
+	card     models.CreditCard
+	firstDue time.Time
+}
+
+// applyCreditCard define fatura e vencimento do lançamento com cartão, sobrescrevendo o vencimento enviado pelo cliente.
+// invoice_month (YYYY-MM) é o mês de vencimento da fatura e pode ser informado para lançamentos retroativos.
+// Sem invoice_month, usa a fatura da data da compra. Sem cartão, limpa a fatura e retorna nil.
+func (s *TransactionService) applyCreditCard(ctx context.Context, t *models.Transaction) (*cardInvoice, error) {
+	requested := t.InvoiceMonth
+	t.InvoiceMonth = ""
+	if t.PaymentMethod != models.CreditCardPayment {
+		return nil, nil
+	}
+
+	card, err := s.creditCardRepo.FindByID(ctx, t.CreditCardID, t.UserId)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return nil, &ValidationError{Fields: []FieldError{{Field: "credit_card_id", Message: "credit card not found"}}}
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	var firstDue time.Time
+	if requested != "" {
+		firstDue, err = time.Parse("2006-01", requested)
+		if err != nil {
+			return nil, &ValidationError{Fields: []FieldError{{Field: "invoice_month", Message: "invoice_month must be in YYYY-MM format"}}}
+		}
+	} else {
+		firstDue = invoiceDueMonth(invoiceCloseMonth(t.TransactionDate, card.ClosingDay), card)
+	}
+
+	inv := &cardInvoice{card: card, firstDue: firstDue}
+	t.InvoiceMonth = firstDue.Format("2006-01")
+	t.DueDate = dueDateIn(firstDue, card.DueDay)
+	return inv, nil
+}
+
 // buildSchedule gera as parcelas de um lançamento. Sem parcelamento retorna nil.
 // O valor é dividido em centavos; a diferença de arredondamento vai para a última parcela.
-func buildSchedule(t models.Transaction, previous []models.Installment) []models.Installment {
+// Com cartão (inv não nulo), cada parcela pertence à fatura do seu mês e vence na data dela.
+func buildSchedule(t models.Transaction, inv *cardInvoice, previous []models.Installment) []models.Installment {
 	count := t.InstallmentCount
 	if count <= 1 {
 		return nil
@@ -309,17 +358,52 @@ func buildSchedule(t models.Transaction, previous []models.Installment) []models
 			cents += remainder
 		}
 
-		installments[i] = models.Installment{
+		inst := models.Installment{
 			Number:  i + 1,
 			DueDate: addMonthsEndOfMonth(t.DueDate, i),
 			Amount:  float64(cents) / 100,
 		}
-		if len(previous) == count {
-			installments[i].PaidDate = previous[i].PaidDate
+		if inv != nil {
+			dueMonth := inv.firstDue.AddDate(0, i, 0)
+			inst.InvoiceMonth = dueMonth.Format("2006-01")
+			inst.DueDate = dueDateIn(dueMonth, inv.card.DueDay)
 		}
+		if len(previous) == count {
+			inst.PaidDate = previous[i].PaidDate
+		}
+		installments[i] = inst
 	}
 
 	return installments
+}
+
+// invoiceCloseMonth devolve o primeiro dia do mês em que a fatura fecha para uma compra na data informada.
+// Compra no dia do fechamento entra na fatura seguinte. Dia de fechamento inexistente no mês usa o último dia.
+func invoiceCloseMonth(purchase time.Time, closingDay int) time.Time {
+	year, month, day := purchase.In(financeLocation).Date()
+	if day >= min(closingDay, daysIn(year, month)) {
+		month++
+	}
+	return time.Date(year, month, 1, 0, 0, 0, 0, time.UTC)
+}
+
+// invoiceDueMonth devolve o mês de vencimento da fatura que fecha em closeMonth.
+// Vence no mesmo mês do fechamento quando due_day é maior que closing_day; senão no mês seguinte.
+func invoiceDueMonth(closeMonth time.Time, card models.CreditCard) time.Time {
+	if card.DueDay <= card.ClosingDay {
+		return closeMonth.AddDate(0, 1, 0)
+	}
+	return closeMonth
+}
+
+// dueDateIn devolve o vencimento de due_day dentro do mês informado. Dia inexistente no mês usa o último dia.
+func dueDateIn(month time.Time, dueDay int) time.Time {
+	year, m, _ := month.Date()
+	return time.Date(year, m, min(dueDay, daysIn(year, m)), 12, 0, 0, 0, time.UTC)
+}
+
+func daysIn(year int, month time.Month) int {
+	return time.Date(year, month+1, 0, 0, 0, 0, 0, time.UTC).Day()
 }
 
 func normalizeInstallmentCount(count int) int {
