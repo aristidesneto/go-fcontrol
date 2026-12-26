@@ -213,4 +213,3 @@ go test ./...      # testes unitários; testes de repositório são pulados sem 
 - **Sem paginação:** listagens têm limite máximo fixo no código (`maxTransactionsPerList`, `maxCategoryList`). Não há paginação por página ou cursor.
 - **Transferências:** `TransferTransaction` existe no modelo, mas a criação só aceita `income` e `expense`.
 - **Credenciais do `compose.yaml`:** usuário e senha do PostgreSQL são fixos e servem apenas para desenvolvimento.
-- **Sem migração de dados do MongoDB:** o banco é recriado a partir das migrations.
