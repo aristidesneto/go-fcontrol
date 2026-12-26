@@ -35,6 +35,15 @@ func InitRouter(router *gin.Engine) error {
 		expense.DELETE("/:id", transactionController.DeleteTransaction)
 	}
 
+	// Dashboard
+	dashboardController := controllers.NewDashboardController(
+		services.NewDashboardService(repositories.NewDashboardRepository(configs.DB)),
+	)
+	dashboard := router.Group("/dashboard", middlewares.RequireAuth(tokens))
+	{
+		dashboard.GET("/summary", dashboardController.GetSummary)
+	}
+
 	// Users
 	userRepo := repositories.NewUserRepository(configs.DB)
 	userController := controllers.NewUserController(services.NewUserService(userRepo))
