@@ -140,6 +140,7 @@ Todas as respostas são JSON. Sucesso: `{ "message": "...", "data": ... }`. Erro
 | `POST` | `/transaction` | sim | Cria lançamento, à vista ou parcelado |
 | `PUT` | `/transaction/:id` | sim | Atualiza lançamento e recalcula parcelas |
 | `DELETE` | `/transaction/:id` | sim | Remove lançamento |
+| `GET` | `/dashboard/summary` | sim | Resumo do mês para o dashboard (`month`, `due_days`) |
 
 ### Modelo de lançamento
 
@@ -162,6 +163,19 @@ Todas as respostas são JSON. Sucesso: `{ "message": "...", "data": ... }`. Erro
 | `type` | `expense`, `income`, `all` | `expense` |
 | `category_id` | UUID de categoria do usuário | sem filtro |
 | `name` | busca parcial, sem diferenciar maiúsculas, na descrição | sem filtro |
+
+### Resumo do dashboard
+
+`GET /dashboard/summary` devolve tudo que a tela inicial precisa em uma chamada: `totals` (receita, despesa e saldo do mês), `due_soon` (despesas não pagas com vencimento na janela), `monthly` (12 meses até o mês de referência), `expenses_by_category` (com a cor da própria categoria) e `recent_transactions` (até 5 lançamentos).
+
+| Parâmetro | Valores | Padrão |
+| --- | --- | --- |
+| `month` | `YYYY-MM` | mês atual (`America/Sao_Paulo`) |
+| `due_days` | inteiro entre `0` e `365` | `7` |
+
+- Competência igual à de `GET /transaction`: cartão entra pela fatura (`invoice_month`) e cada parcela entra no mês dela. Lançamento sem parcelas usa uma parcela implícita, com o `due_date` e o `paid_date` do próprio lançamento.
+- "Hoje" é a data do servidor, não a do navegador.
+- Índices usados pelas consultas: `transactions (user_id, transaction_date)`, `installments (user_id, invoice_month)` e a chave primária de `installments`.
 
 ## Exemplos
 
@@ -212,4 +226,5 @@ go test ./...      # testes unitários; testes de repositório são pulados sem 
 
 - **Sem paginação:** listagens têm limite máximo fixo no código (`maxTransactionsPerList`, `maxCategoryList`). Não há paginação por página ou cursor.
 - **Transferências:** `TransferTransaction` existe no modelo, mas a criação só aceita `income` e `expense`.
+- **Parcelas no dashboard:** `GET /dashboard/summary` soma cada parcela no próprio mês, mas `recent_transactions` e a listagem de `GET /transaction` mostram o valor total do lançamento. Um parcelado aparece com o valor cheio na lista e com o valor da parcela nos totais.
 - **Credenciais do `compose.yaml`:** usuário e senha do PostgreSQL são fixos e servem apenas para desenvolvimento.
