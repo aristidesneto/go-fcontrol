@@ -164,6 +164,7 @@ func (s *AuthService) Me(ctx context.Context, userID uuid.UUID) (models.UserResp
 	if err != nil {
 		return models.UserResponse{}, fmt.Errorf("find user by id: %w", err)
 	}
+	user.Initials = models.Initials(user.Name)
 	return user, nil
 }
 

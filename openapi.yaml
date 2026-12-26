@@ -586,7 +586,10 @@ paths:
     post:
       tags: [User]
       summary: Cria usuário
-      description: A senha é armazenada com bcrypt. Rota pública (sem autenticação).
+      description: |
+        A senha é armazenada com bcrypt. Rota pública (sem autenticação).
+        Nome: sem espaços nas pontas, obrigatório. E-mail: formato válido e único. Senha: obrigatória.
+        Falhas de validação retornam 422 com `fields`.
       operationId: createUser
       security: []
       requestBody:
@@ -609,10 +612,13 @@ paths:
                 properties:
                   message:
                     type: string
+                    example: ok
                   data:
                     $ref: "#/components/schemas/UserResponse"
         "400":
           $ref: "#/components/responses/BadRequest"
+        "422":
+          $ref: "#/components/responses/ValidationError"
         "500":
           $ref: "#/components/responses/InternalError"
 
@@ -879,14 +885,24 @@ components:
           writeOnly: true
     UserResponse:
       type: object
+      description: Usuário exposto pela API. Nunca inclui a senha nem o hash.
       properties:
         id:
           type: string
+          format: uuid
         name:
           type: string
+          example: João Silva
         email:
           type: string
           format: email
+        initials:
+          type: string
+          description: |
+            Iniciais do nome em maiúsculas, sem acentos. Nome com várias palavras usa a primeira letra
+            da primeira e da última palavra; nome de uma palavra usa suas duas primeiras letras.
+            Vazio (`""`) quando o nome não tem letras (ex.: só espaços).
+          example: JS
     ErrorResponse:
       type: object
       properties:

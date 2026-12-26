@@ -70,7 +70,7 @@ func (s *UserService) CreateUser(ctx context.Context, input models.UserInput) (*
 	}
 	slog.Info("User created", "id", id.String())
 
-	return &models.UserResponse{ID: id, Name: name, Email: email}, nil
+	return &models.UserResponse{ID: id, Name: name, Email: email, Initials: models.Initials(name)}, nil
 }
 
 func normalizeEmail(email string) string {
