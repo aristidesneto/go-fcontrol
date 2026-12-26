@@ -216,6 +216,8 @@ Relatar na resposta os comandos executados e seus resultados. O que não foi ver
 
 ## Commits
 
+- **Nunca commitar por iniciativa própria.** Alterações ficam no worktree até o usuário confirmar explicitamente o commit, caso a caso. Isso vale mesmo após concluir e verificar uma tarefa.
+
 Seguir [Conventional Commits](https://www.conventionalcommits.org/pt-br/v1.0.0/).
 
 Formato:
