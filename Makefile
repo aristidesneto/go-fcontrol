@@ -7,6 +7,7 @@ NC=\033[0m # No Color
 
 DATABASE_URL ?= postgres://fcontrol:fcontrol@localhost:5432/fcontrol?sslmode=disable
 GOOSE=go tool goose -dir migrations postgres "$(DATABASE_URL)"
+SEED=go tool goose -dir seeds -no-versioning postgres "$(DATABASE_URL)"
 
 build:
 	@echo "${GREEN}Construindo a imagem...${NC}"
@@ -32,6 +33,17 @@ migrate-down:
 
 migrate-status:
 	$(GOOSE) status
+
+seed-reset:
+	$(SEED) reset
+
+seed:
+	$(SEED) up
+
+# Pede a senha sem eco e imprime o hash bcrypt para colar em um seed.
+hash:
+	@printf 'Senha: '; stty -echo 2>/dev/null; read -r pw; stty echo 2>/dev/null; echo; \
+	printf '%s' "$$pw" | go run ./cmd/hashpassword
 
 # Uso: make migrate-create name=create_users
 migrate-create:
