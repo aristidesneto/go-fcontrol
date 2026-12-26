@@ -24,19 +24,5 @@ CREATE TABLE transactions (
 CREATE INDEX transactions_user_id_transaction_date_idx ON transactions (user_id, transaction_date);
 CREATE INDEX transactions_credit_card_id_idx ON transactions (credit_card_id);
 
-CREATE TABLE installments (
-    transaction_id uuid NOT NULL REFERENCES transactions (id) ON DELETE CASCADE,
-    number int NOT NULL CHECK (number >= 1),
-    user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
-    amount_cents bigint NOT NULL CHECK (amount_cents >= 0),
-    due_date timestamptz NOT NULL,
-    invoice_month char(7) NULL,
-    paid_date timestamptz NULL,
-    PRIMARY KEY (transaction_id, number)
-);
-
-CREATE INDEX installments_user_id_invoice_month_idx ON installments (user_id, invoice_month);
-
 -- +goose Down
-DROP TABLE installments;
 DROP TABLE transactions;
