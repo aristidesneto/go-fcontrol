@@ -24,10 +24,10 @@ type AuthController struct {
 	service *services.AuthService
 }
 
-func NewAuthController(tokens *services.TokenService) (*AuthController, error) {
+func NewAuthController(tokens *services.TokenService, users *repositories.UserRepository, refresh *repositories.RefreshTokenRepository) (*AuthController, error) {
 	service, err := services.NewAuthService(
-		repositories.NewUserRepository(),
-		repositories.NewRefreshTokenRepository(),
+		users,
+		refresh,
 		tokens,
 	)
 	if err != nil {

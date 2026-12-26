@@ -11,21 +11,20 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 )
 
 type CreditCardController struct {
-	service services.CreditCardService
+	service *services.CreditCardService
 }
 
-func NewCreditCardController() *CreditCardController {
-	return &CreditCardController{
-		service: *services.NewCreditCardService(),
-	}
+func NewCreditCardController(service *services.CreditCardService) *CreditCardController {
+	return &CreditCardController{service: service}
 }
 
-// GetCreditCards lista os cartões do usuário informado em user_id (obrigatório).
+// GetCreditCards lista os cartões do usuário autenticado.
 func (cc *CreditCardController) GetCreditCards(c *gin.Context) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
 	defer cancel()
 
 	userID, ok := middlewares.CurrentUserID(c)
@@ -34,7 +33,7 @@ func (cc *CreditCardController) GetCreditCards(c *gin.Context) {
 		return
 	}
 
-	cards, err := cc.service.ListCreditCards(ctx, userID.Hex())
+	cards, err := cc.service.ListCreditCards(ctx, userID)
 	if err != nil {
 		creditCardError(c, err)
 		return
@@ -47,16 +46,15 @@ func (cc *CreditCardController) GetCreditCards(c *gin.Context) {
 }
 
 func (cc *CreditCardController) GetCreditCardByID(c *gin.Context) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
 	defer cancel()
 
-	userID, ok := middlewares.CurrentUserID(c)
+	userID, id, ok := creditCardParams(c)
 	if !ok {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "Unauthorized"})
 		return
 	}
 
-	card, err := cc.service.GetCreditCard(ctx, userID.Hex(), c.Param("id"))
+	card, err := cc.service.GetCreditCard(ctx, userID, id)
 	if err != nil {
 		creditCardError(c, err)
 		return
@@ -69,7 +67,7 @@ func (cc *CreditCardController) GetCreditCardByID(c *gin.Context) {
 }
 
 func (cc *CreditCardController) CreateCreditCard(c *gin.Context) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
 	defer cancel()
 
 	userID, ok := middlewares.CurrentUserID(c)
@@ -101,12 +99,11 @@ func (cc *CreditCardController) CreateCreditCard(c *gin.Context) {
 }
 
 func (cc *CreditCardController) UpdateCreditCard(c *gin.Context) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
 	defer cancel()
 
-	userID, ok := middlewares.CurrentUserID(c)
+	userID, id, ok := creditCardParams(c)
 	if !ok {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "Unauthorized"})
 		return
 	}
 
@@ -118,9 +115,8 @@ func (cc *CreditCardController) UpdateCreditCard(c *gin.Context) {
 		})
 		return
 	}
-	input.UserID = userID
 
-	card, err := cc.service.UpdateCreditCard(ctx, c.Param("id"), input)
+	card, err := cc.service.UpdateCreditCard(ctx, userID, id, input)
 	if err != nil {
 		creditCardError(c, err)
 		return
@@ -134,21 +130,35 @@ func (cc *CreditCardController) UpdateCreditCard(c *gin.Context) {
 
 // DeleteCreditCard remove o cartão do usuário autenticado.
 func (cc *CreditCardController) DeleteCreditCard(c *gin.Context) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
 	defer cancel()
 
-	userID, ok := middlewares.CurrentUserID(c)
+	userID, id, ok := creditCardParams(c)
 	if !ok {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "Unauthorized"})
 		return
 	}
 
-	if err := cc.service.DeleteCreditCard(ctx, userID.Hex(), c.Param("id")); err != nil {
+	if err := cc.service.DeleteCreditCard(ctx, userID, id); err != nil {
 		creditCardError(c, err)
 		return
 	}
 
 	c.Status(http.StatusNoContent)
+}
+
+// creditCardParams lê o usuário do token e o id da rota. Responde 401 ou 400 e retorna ok=false quando inválidos.
+func creditCardParams(c *gin.Context) (uuid.UUID, uuid.UUID, bool) {
+	userID, ok := middlewares.CurrentUserID(c)
+	if !ok {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "Unauthorized"})
+		return uuid.Nil, uuid.Nil, false
+	}
+	id, err := uuid.Parse(c.Param("id"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid credit card id"})
+		return uuid.Nil, uuid.Nil, false
+	}
+	return userID, id, true
 }
 
 // creditCardError mapeia erros do serviço para status HTTP.
@@ -160,8 +170,6 @@ func creditCardError(c *gin.Context, err error) {
 			"error":  "Validation failed",
 			"fields": validationErr.Fields,
 		})
-	case errors.Is(err, services.ErrInvalidID):
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 	case errors.Is(err, services.ErrCreditCardNotFound):
 		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
 	case errors.Is(err, services.ErrCreditCardInUse):

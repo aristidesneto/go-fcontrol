@@ -16,17 +16,15 @@ import (
 const maxUserBodyBytes = 1 << 20
 
 type UserController struct {
-	service services.UserService
+	service *services.UserService
 }
 
-func NewUserController() *UserController {
-	return &UserController{
-		service: *services.NewUserService(),
-	}
+func NewUserController(service *services.UserService) *UserController {
+	return &UserController{service: service}
 }
 
 func (cc *UserController) CreateUser(c *gin.Context) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
 	defer cancel()
 
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxUserBodyBytes)
@@ -56,26 +54,3 @@ func (cc *UserController) CreateUser(c *gin.Context) {
 		"data":    res,
 	})
 }
-
-// func StoreUser(c *gin.Context) {
-// 	var user models.User
-// 	if err := c.ShouldBindJSON(&user); err != nil {
-// 		c.JSON(http.StatusBadRequest, gin.H{
-// 			"error": err.Error(),
-// 		})
-// 		return
-// 	}
-
-// 	res, err := services.CreateUser(user)
-// 	if err != nil {
-// 		c.JSON(http.StatusInternalServerError, gin.H{
-// 			"error": err.Error(),
-// 		})
-// 		return
-// 	}
-
-// 	c.JSON(http.StatusCreated, gin.H{
-// 		"message": "User created successfully",
-// 		"data":    res.InsertedID,
-// 	})
-// }

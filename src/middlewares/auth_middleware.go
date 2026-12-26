@@ -6,7 +6,7 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
-	"go.mongodb.org/mongo-driver/v2/bson"
+	"github.com/google/uuid"
 )
 
 const userIDContextKey = "user_id"
@@ -32,12 +32,12 @@ func RequireAuth(tokens *services.TokenService) gin.HandlerFunc {
 }
 
 // CurrentUserID devolve o user_id autenticado pelo RequireAuth.
-func CurrentUserID(c *gin.Context) (bson.ObjectID, bool) {
+func CurrentUserID(c *gin.Context) (uuid.UUID, bool) {
 	value, ok := c.Get(userIDContextKey)
 	if !ok {
-		return bson.ObjectID{}, false
+		return uuid.UUID{}, false
 	}
-	id, ok := value.(bson.ObjectID)
+	id, ok := value.(uuid.UUID)
 	return id, ok
 }
 

@@ -19,8 +19,7 @@ type Auth struct {
 }
 
 type Database struct {
-	Name string
-	Uri  string
+	URL string
 }
 
 var EnvConfig *Config
@@ -33,11 +32,10 @@ func LoadConfig() error {
 	}
 
 	appName := os.Getenv("APP_NAME")
-	dbName := os.Getenv("MONGODB_DATABASE")
-	dbUri := os.Getenv("MONGODB_URI")
+	pgUri := os.Getenv("DATABASE_URL")
 	jwtSecret := os.Getenv("JWT_SECRET")
 
-	if appName == "" || dbName == "" || dbUri == "" {
+	if appName == "" || pgUri == "" {
 		return errors.New("missing required environment variables")
 	}
 	// HS256 exige chave com pelo menos 256 bits.
@@ -48,8 +46,7 @@ func LoadConfig() error {
 	EnvConfig = &Config{
 		AppName: os.Getenv("APP_NAME"),
 		Database: Database{
-			Name: os.Getenv("MONGODB_DATABASE"),
-			Uri:  os.Getenv("MONGODB_URI"),
+			URL: pgUri,
 		},
 		Auth: Auth{
 			JWTSecret: jwtSecret,

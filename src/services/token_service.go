@@ -5,7 +5,7 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
-	"go.mongodb.org/mongo-driver/v2/bson"
+	"github.com/google/uuid"
 )
 
 const (
@@ -26,9 +26,9 @@ func NewTokenService(secret string) *TokenService {
 	return &TokenService{secret: []byte(secret), now: time.Now}
 }
 
-func (s *TokenService) IssueAccess(userID bson.ObjectID, now time.Time) (string, error) {
+func (s *TokenService) IssueAccess(userID uuid.UUID, now time.Time) (string, error) {
 	claims := jwt.RegisteredClaims{
-		Subject:   userID.Hex(),
+		Subject:   userID.String(),
 		IssuedAt:  jwt.NewNumericDate(now),
 		ExpiresAt: jwt.NewNumericDate(now.Add(AccessTokenTTL)),
 		Issuer:    tokenIssuer,
@@ -38,7 +38,7 @@ func (s *TokenService) IssueAccess(userID bson.ObjectID, now time.Time) (string,
 }
 
 // ParseAccess valida assinatura, algoritmo, emissor, audiência e expiração, e devolve o user_id (sub).
-func (s *TokenService) ParseAccess(raw string) (bson.ObjectID, error) {
+func (s *TokenService) ParseAccess(raw string) (uuid.UUID, error) {
 	claims := &jwt.RegisteredClaims{}
 	_, err := jwt.ParseWithClaims(raw, claims,
 		func(*jwt.Token) (any, error) { return s.secret, nil },
@@ -50,12 +50,12 @@ func (s *TokenService) ParseAccess(raw string) (bson.ObjectID, error) {
 		jwt.WithTimeFunc(s.now),
 	)
 	if err != nil {
-		return bson.ObjectID{}, ErrInvalidAccessToken
+		return uuid.UUID{}, ErrInvalidAccessToken
 	}
 
-	id, err := bson.ObjectIDFromHex(claims.Subject)
+	id, err := uuid.Parse(claims.Subject)
 	if err != nil {
-		return bson.ObjectID{}, ErrInvalidAccessToken
+		return uuid.UUID{}, ErrInvalidAccessToken
 	}
 	return id, nil
 }

@@ -2,6 +2,7 @@ package services
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"go-fcontrol-api/src/models"
 	"go-fcontrol-api/src/repositories"
@@ -11,8 +12,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.mongodb.org/mongo-driver/v2/mongo"
+	"github.com/google/uuid"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -25,14 +25,17 @@ const (
 	maxEmailLength   = 254
 )
 
-type UserService struct {
-	repo repositories.UserRepository
+// userStore é o que o serviço precisa do repositório de usuários.
+type userStore interface {
+	CreateUser(ctx context.Context, user models.User) error
 }
 
-func NewUserService() *UserService {
-	return &UserService{
-		repo: *repositories.NewUserRepository(),
-	}
+type UserService struct {
+	repo userStore
+}
+
+func NewUserService(repo userStore) *UserService {
+	return &UserService{repo: repo}
 }
 
 // CreateUser valida o cadastro, grava a senha como hash bcrypt e devolve o usuário sem o hash.
@@ -48,26 +51,26 @@ func (s *UserService) CreateUser(ctx context.Context, input models.UserInput) (*
 		return nil, fmt.Errorf("hash password: %w", err)
 	}
 
+	id, err := uuid.NewV7()
+	if err != nil {
+		return nil, fmt.Errorf("generate user id: %w", err)
+	}
 	user := models.User{
+		ID:           id,
 		Name:         name,
 		Email:        email,
 		PasswordHash: string(hash),
 		CreatedAt:    time.Now().UTC(),
 	}
-	res, err := s.repo.CreateUser(ctx, user)
-	if mongo.IsDuplicateKeyError(err) {
-		return nil, &ValidationError{Fields: []FieldError{{Field: "email", Message: "email already registered"}}}
-	}
-	if err != nil {
+	if err := s.repo.CreateUser(ctx, user); err != nil {
+		if errors.Is(err, repositories.ErrEmailTaken) {
+			return nil, &ValidationError{Fields: []FieldError{{Field: "email", Message: "email already registered"}}}
+		}
 		return nil, err
 	}
-	slog.Info("User created", "id", res.InsertedID)
+	slog.Info("User created", "id", id.String())
 
-	return &models.UserResponse{
-		ID:    res.InsertedID.(bson.ObjectID),
-		Name:  name,
-		Email: email,
-	}, nil
+	return &models.UserResponse{ID: id, Name: name, Email: email}, nil
 }
 
 func normalizeEmail(email string) string {

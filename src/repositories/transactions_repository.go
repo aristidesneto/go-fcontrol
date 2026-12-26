@@ -2,71 +2,266 @@ package repositories
 
 import (
 	"context"
-	"go-fcontrol-api/src/configs"
+	"errors"
+	"fmt"
 	"go-fcontrol-api/src/models"
-	"log/slog"
+	"time"
 
-	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.mongodb.org/mongo-driver/v2/mongo"
-	"go.mongodb.org/mongo-driver/v2/mongo/options"
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+// maxTransactionsPerList limita a listagem; o filtro de mês já restringe o volume.
+const maxTransactionsPerList = 500
+
+// TransactionQuery são os filtros da listagem. CategoryID nil, Type vazio e Name vazio significam sem filtro.
+// Month é YYYY-MM e [Start, End) é o intervalo desse mês no fuso financeiro.
+type TransactionQuery struct {
+	UserID     uuid.UUID
+	CategoryID *uuid.UUID
+	Type       string
+	Name       string
+	Month      string
+	Start      time.Time
+	End        time.Time
+}
+
 type TransactionRepository struct {
-	collection *mongo.Collection
+	db *pgxpool.Pool
 }
 
-func NewTransactionRepository() *TransactionRepository {
-	return &TransactionRepository{
-		collection: configs.MongoDatabase.Collection("transactions"),
+func NewTransactionRepository(db *pgxpool.Pool) *TransactionRepository {
+	return &TransactionRepository{db: db}
+}
+
+const transactionColumns = `t.id, t.user_id, t.category_id, t.credit_card_id, COALESCE(t.invoice_month, ''), t.type, t.payment_method, t.amount_cents, t.description, COALESCE(t.notes, ''), t.transaction_date, t.due_date, t.paid_date, t.installment_count, t.is_recurring, t.recurrence_end, t.created_at, t.updated_at`
+
+// listTransactionsSQL aplica a regra de fatura: parcelado vale pela fatura da parcela ou pelo vencimento da parcela;
+// lançamento único com cartão vale pela fatura; os demais valem pela data do lançamento.
+const listTransactionsSQL = `
+SELECT ` + transactionColumns + `
+FROM transactions t
+WHERE t.user_id = $1
+  AND ($2::uuid IS NULL OR t.category_id = $2)
+  AND ($3::text = '' OR t.type = $3)
+  AND ($4::text = '' OR t.description ILIKE '%' || $4 || '%')
+  AND (
+    EXISTS (SELECT 1 FROM installments i WHERE i.transaction_id = t.id AND i.invoice_month = $5)
+    OR EXISTS (SELECT 1 FROM installments i WHERE i.transaction_id = t.id AND i.invoice_month IS NULL AND i.due_date >= $6 AND i.due_date < $7)
+    OR (NOT EXISTS (SELECT 1 FROM installments i WHERE i.transaction_id = t.id) AND t.invoice_month = $5)
+    OR (NOT EXISTS (SELECT 1 FROM installments i WHERE i.transaction_id = t.id) AND t.invoice_month IS NULL AND t.transaction_date >= $6 AND t.transaction_date < $7)
+  )
+ORDER BY t.transaction_date DESC
+LIMIT $8`
+
+const insertTransactionSQL = `
+INSERT INTO transactions (id, user_id, category_id, credit_card_id, invoice_month, type, payment_method, amount_cents, description, notes, transaction_date, due_date, paid_date, installment_count, is_recurring, recurrence_end, created_at, updated_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)`
+
+const updateTransactionSQL = `
+UPDATE transactions
+SET category_id = $3, credit_card_id = $4, invoice_month = $5, type = $6, payment_method = $7, amount_cents = $8,
+    description = $9, notes = $10, transaction_date = $11, due_date = $12, paid_date = $13,
+    installment_count = $14, is_recurring = $15, recurrence_end = $16, updated_at = $17
+WHERE id = $1 AND user_id = $2`
+
+// ListTransactions devolve os lançamentos que atendem ao filtro, com as parcelas de cada um.
+func (r *TransactionRepository) ListTransactions(ctx context.Context, q TransactionQuery) ([]models.Transaction, error) {
+	rows, err := r.db.Query(ctx, listTransactionsSQL,
+		q.UserID, q.CategoryID, q.Type, likeEscaper.Replace(q.Name), q.Month, q.Start, q.End, maxTransactionsPerList,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list transactions: %w", err)
 	}
-}
+	defer rows.Close()
 
-func (r *TransactionRepository) GetTransactions(ctx context.Context, filter bson.M) ([]models.Transaction, error) {
-	slog.Debug("Searching transactions", "filter", filter)
-	opts := options.Find().SetSort(bson.D{{Key: "transaction_date", Value: -1}})
-	cursor, err := r.collection.Find(ctx, filter, opts)
+	transactions := make([]models.Transaction, 0)
+	for rows.Next() {
+		t, err := scanTransaction(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan transaction: %w", err)
+		}
+		transactions = append(transactions, t)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list transactions: %w", err)
+	}
+	if len(transactions) == 0 {
+		return transactions, nil
+	}
+
+	ids := make([]uuid.UUID, len(transactions))
+	for i := range transactions {
+		ids[i] = transactions[i].ID
+	}
+	byTransaction, err := r.installmentsByTransaction(ctx, ids)
 	if err != nil {
 		return nil, err
 	}
-	defer cursor.Close(ctx)
-
-	transactions := make([]models.Transaction, 0)
-	if err := cursor.All(ctx, &transactions); err != nil {
-		return nil, err
+	for i := range transactions {
+		transactions[i].Installments = byTransaction[transactions[i].ID]
 	}
-
 	return transactions, nil
 }
 
-// FindTransactionByID retorna mongo.ErrNoDocuments quando não existe ou é de outro usuário.
-func (r *TransactionRepository) FindTransactionByID(ctx context.Context, id, userID bson.ObjectID) (models.Transaction, error) {
-	var transaction models.Transaction
-	err := r.collection.FindOne(ctx, bson.M{"_id": id, "user_id": userID}).Decode(&transaction)
-	return transaction, err
-}
-
-func (r *TransactionRepository) CreateTransaction(ctx context.Context, transaction models.Transaction) (*mongo.InsertOneResult, error) {
-	slog.Debug("Creating transaction")
-	res, err := r.collection.InsertOne(ctx, transaction)
+// FindTransactionByID retorna ErrNotFound quando não existe ou é de outro usuário.
+func (r *TransactionRepository) FindTransactionByID(ctx context.Context, id, userID uuid.UUID) (models.Transaction, error) {
+	row := r.db.QueryRow(ctx,
+		`SELECT `+transactionColumns+` FROM transactions t WHERE t.id = $1 AND t.user_id = $2`,
+		id, userID,
+	)
+	t, err := scanTransaction(row)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return models.Transaction{}, ErrNotFound
+	}
 	if err != nil {
-		slog.Debug("Error to create transaction", "error", err)
-		return nil, err
+		return models.Transaction{}, fmt.Errorf("find transaction: %w", err)
 	}
 
-	return res, nil
+	byTransaction, err := r.installmentsByTransaction(ctx, []uuid.UUID{t.ID})
+	if err != nil {
+		return models.Transaction{}, err
+	}
+	t.Installments = byTransaction[t.ID]
+	return t, nil
 }
 
-func (r *TransactionRepository) ReplaceTransaction(ctx context.Context, id, userID bson.ObjectID, transaction models.Transaction) (*mongo.UpdateResult, error) {
-	slog.Debug("Replacing transaction", "id", id)
-	return r.collection.ReplaceOne(ctx, bson.M{"_id": id, "user_id": userID}, transaction)
+// CreateTransaction grava o lançamento e suas parcelas na mesma transação de banco.
+func (r *TransactionRepository) CreateTransaction(ctx context.Context, t models.Transaction) error {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin create transaction: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	if _, err := tx.Exec(ctx, insertTransactionSQL, transactionArgs(t)...); err != nil {
+		return fmt.Errorf("insert transaction: %w", err)
+	}
+	if err := insertInstallments(ctx, tx, t); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit create transaction: %w", err)
+	}
+	return nil
 }
 
-func (r *TransactionRepository) DeleteTransaction(ctx context.Context, id, userID bson.ObjectID) (*mongo.DeleteResult, error) {
-	slog.Debug("Deleting transaction", "id", id)
-	return r.collection.DeleteOne(ctx, bson.M{"_id": id, "user_id": userID})
+// ReplaceTransaction atualiza o lançamento e troca todas as suas parcelas na mesma transação de banco.
+// Retorna ErrNotFound quando não existe ou é de outro usuário.
+func (r *TransactionRepository) ReplaceTransaction(ctx context.Context, t models.Transaction) error {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin replace transaction: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	tag, err := tx.Exec(ctx, updateTransactionSQL,
+		t.ID, t.UserID, t.CategoryID, t.CreditCardID, nullIfEmpty(t.InvoiceMonth), string(t.Type), string(t.PaymentMethod),
+		t.AmountCents, t.Description, t.Notes, t.TransactionDate, t.DueDate, t.Paid, t.InstallmentCount,
+		t.IsRecurring, t.RecurrenceEnd, t.UpdatedAt,
+	)
+	if err != nil {
+		return fmt.Errorf("update transaction: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+
+	if _, err := tx.Exec(ctx, `DELETE FROM installments WHERE transaction_id = $1`, t.ID); err != nil {
+		return fmt.Errorf("delete installments: %w", err)
+	}
+	if err := insertInstallments(ctx, tx, t); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit replace transaction: %w", err)
+	}
+	return nil
 }
 
-// CountByCreditCard conta os lançamentos do usuário vinculados ao cartão.
-func (r *TransactionRepository) CountByCreditCard(ctx context.Context, userID, cardID bson.ObjectID) (int64, error) {
-	return r.collection.CountDocuments(ctx, bson.M{"user_id": userID, "credit_card_id": cardID})
+// DeleteTransaction remove o lançamento; as parcelas saem por cascata.
+// Retorna ErrNotFound quando não existe ou é de outro usuário.
+func (r *TransactionRepository) DeleteTransaction(ctx context.Context, id, userID uuid.UUID) error {
+	tag, err := r.db.Exec(ctx, `DELETE FROM transactions WHERE id = $1 AND user_id = $2`, id, userID)
+	if err != nil {
+		return fmt.Errorf("delete transaction: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (r *TransactionRepository) installmentsByTransaction(ctx context.Context, ids []uuid.UUID) (map[uuid.UUID][]models.Installment, error) {
+	keys := make([]string, len(ids))
+	for i, id := range ids {
+		keys[i] = id.String()
+	}
+	rows, err := r.db.Query(ctx,
+		`SELECT transaction_id, number, amount_cents, due_date, COALESCE(invoice_month, ''), paid_date
+		FROM installments
+		WHERE transaction_id = ANY($1::uuid[])
+		ORDER BY transaction_id, number`,
+		keys,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list installments: %w", err)
+	}
+	defer rows.Close()
+
+	byTransaction := make(map[uuid.UUID][]models.Installment, len(ids))
+	for rows.Next() {
+		var transactionID uuid.UUID
+		var inst models.Installment
+		if err := rows.Scan(&transactionID, &inst.Number, &inst.AmountCents, &inst.DueDate, &inst.InvoiceMonth, &inst.PaidDate); err != nil {
+			return nil, fmt.Errorf("scan installment: %w", err)
+		}
+		byTransaction[transactionID] = append(byTransaction[transactionID], inst)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list installments: %w", err)
+	}
+	return byTransaction, nil
+}
+
+func insertInstallments(ctx context.Context, tx pgx.Tx, t models.Transaction) error {
+	for _, inst := range t.Installments {
+		if _, err := tx.Exec(ctx,
+			`INSERT INTO installments (transaction_id, number, user_id, amount_cents, due_date, invoice_month, paid_date)
+			VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+			t.ID, inst.Number, t.UserID, inst.AmountCents, inst.DueDate, nullIfEmpty(inst.InvoiceMonth), inst.PaidDate,
+		); err != nil {
+			return fmt.Errorf("insert installment %d: %w", inst.Number, err)
+		}
+	}
+	return nil
+}
+
+// transactionArgs são os valores de insertTransactionSQL, na ordem das colunas.
+func transactionArgs(t models.Transaction) []any {
+	return []any{
+		t.ID, t.UserID, t.CategoryID, t.CreditCardID, nullIfEmpty(t.InvoiceMonth), string(t.Type), string(t.PaymentMethod),
+		t.AmountCents, t.Description, t.Notes, t.TransactionDate, t.DueDate, t.Paid, t.InstallmentCount,
+		t.IsRecurring, t.RecurrenceEnd, t.CreatedAt, t.UpdatedAt,
+	}
+}
+
+func scanTransaction(row rowScanner) (models.Transaction, error) {
+	var t models.Transaction
+	if err := row.Scan(
+		&t.ID, &t.UserID, &t.CategoryID, &t.CreditCardID, &t.InvoiceMonth, &t.Type, &t.PaymentMethod,
+		&t.AmountCents, &t.Description, &t.Notes, &t.TransactionDate, &t.DueDate, &t.Paid,
+		&t.InstallmentCount, &t.IsRecurring, &t.RecurrenceEnd, &t.CreatedAt, &t.UpdatedAt,
+	); err != nil {
+		return models.Transaction{}, err
+	}
+	return t, nil
+}
+
+func nullIfEmpty(s string) *string {
+	if s == "" {
+		return nil
+	}
+	return &s
 }

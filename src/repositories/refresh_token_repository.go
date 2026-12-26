@@ -3,78 +3,83 @@ package repositories
 import (
 	"context"
 	"errors"
-	"go-fcontrol-api/src/configs"
+	"fmt"
 	"go-fcontrol-api/src/models"
 	"time"
 
-	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.mongodb.org/mongo-driver/v2/mongo"
-	"go.mongodb.org/mongo-driver/v2/mongo/options"
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+// RefreshTokenRepository acessa a tabela refresh_tokens. Só o hash do token é persistido.
 type RefreshTokenRepository struct {
-	collection *mongo.Collection
+	db *pgxpool.Pool
 }
 
-func NewRefreshTokenRepository() *RefreshTokenRepository {
-	return &RefreshTokenRepository{
-		collection: configs.MongoDatabase.Collection("refresh_tokens"),
-	}
-}
-
-// EnsureIndexes cria os índices de refresh_tokens. Deve rodar na inicialização.
-// O índice TTL em expires_at remove tokens expirados automaticamente.
-func (r *RefreshTokenRepository) EnsureIndexes(ctx context.Context) error {
-	_, err := r.collection.Indexes().CreateMany(ctx, []mongo.IndexModel{
-		{
-			Keys:    bson.D{{Key: "token_hash", Value: 1}},
-			Options: options.Index().SetUnique(true).SetName("uniq_token_hash"),
-		},
-		{
-			Keys:    bson.D{{Key: "family_id", Value: 1}},
-			Options: options.Index().SetName("family_id"),
-		},
-		{
-			Keys:    bson.D{{Key: "expires_at", Value: 1}},
-			Options: options.Index().SetExpireAfterSeconds(0).SetName("ttl_expires_at"),
-		},
-	})
-	return err
+func NewRefreshTokenRepository(db *pgxpool.Pool) *RefreshTokenRepository {
+	return &RefreshTokenRepository{db: db}
 }
 
 func (r *RefreshTokenRepository) Insert(ctx context.Context, token models.RefreshToken) error {
-	_, err := r.collection.InsertOne(ctx, token)
-	return err
+	_, err := r.db.Exec(ctx,
+		`INSERT INTO refresh_tokens (id, user_id, family_id, token_hash, expires_at, created_at)
+		 VALUES ($1, $2, $3, $4, $5, $6)`,
+		token.ID, token.UserID, token.FamilyID, token.TokenHash, token.ExpiresAt, token.CreatedAt,
+	)
+	if err != nil {
+		return fmt.Errorf("insert refresh token: %w", err)
+	}
+	return nil
 }
 
 // FindByHash retorna o token pelo hash, inclusive revogado.
 func (r *RefreshTokenRepository) FindByHash(ctx context.Context, hash string) (models.RefreshToken, error) {
 	var token models.RefreshToken
-	err := r.collection.FindOne(ctx, bson.M{"token_hash": hash}).Decode(&token)
-	if errors.Is(err, mongo.ErrNoDocuments) {
-		return token, ErrNotFound
+	err := r.db.QueryRow(ctx,
+		`SELECT id, user_id, family_id, token_hash, expires_at, revoked_at, created_at
+		 FROM refresh_tokens WHERE token_hash = $1`,
+		hash,
+	).Scan(&token.ID, &token.UserID, &token.FamilyID, &token.TokenHash, &token.ExpiresAt, &token.RevokedAt, &token.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return models.RefreshToken{}, ErrNotFound
 	}
-	return token, err
+	if err != nil {
+		return models.RefreshToken{}, fmt.Errorf("find refresh token: %w", err)
+	}
+	return token, nil
 }
 
 // RevokeIfActive marca o token como revogado somente se ainda estiver ativo.
 // Retorna false quando outra requisição já o revogou, o que é o sinal de reuso concorrente.
-func (r *RefreshTokenRepository) RevokeIfActive(ctx context.Context, id bson.ObjectID, at time.Time) (bool, error) {
-	res, err := r.collection.UpdateOne(ctx,
-		bson.M{"_id": id, "revoked_at": bson.M{"$exists": false}},
-		bson.M{"$set": bson.M{"revoked_at": at}},
+func (r *RefreshTokenRepository) RevokeIfActive(ctx context.Context, id uuid.UUID, at time.Time) (bool, error) {
+	tag, err := r.db.Exec(ctx,
+		`UPDATE refresh_tokens SET revoked_at = $2 WHERE id = $1 AND revoked_at IS NULL`,
+		id, at,
 	)
 	if err != nil {
-		return false, err
+		return false, fmt.Errorf("revoke refresh token: %w", err)
 	}
-	return res.MatchedCount == 1, nil
+	return tag.RowsAffected() == 1, nil
 }
 
 // RevokeFamily revoga todos os tokens ativos de uma sessão.
-func (r *RefreshTokenRepository) RevokeFamily(ctx context.Context, familyID bson.ObjectID, at time.Time) error {
-	_, err := r.collection.UpdateMany(ctx,
-		bson.M{"family_id": familyID, "revoked_at": bson.M{"$exists": false}},
-		bson.M{"$set": bson.M{"revoked_at": at}},
+func (r *RefreshTokenRepository) RevokeFamily(ctx context.Context, familyID uuid.UUID, at time.Time) error {
+	_, err := r.db.Exec(ctx,
+		`UPDATE refresh_tokens SET revoked_at = $2 WHERE family_id = $1 AND revoked_at IS NULL`,
+		familyID, at,
 	)
-	return err
+	if err != nil {
+		return fmt.Errorf("revoke refresh family: %w", err)
+	}
+	return nil
+}
+
+// DeleteExpired remove os tokens com expires_at anterior a now e devolve quantos foram removidos.
+func (r *RefreshTokenRepository) DeleteExpired(ctx context.Context, now time.Time) (int64, error) {
+	tag, err := r.db.Exec(ctx, `DELETE FROM refresh_tokens WHERE expires_at < $1`, now)
+	if err != nil {
+		return 0, fmt.Errorf("delete expired refresh tokens: %w", err)
+	}
+	return tag.RowsAffected(), nil
 }

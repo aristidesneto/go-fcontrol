@@ -6,24 +6,24 @@ import (
 	"go-fcontrol-api/src/middlewares"
 	"go-fcontrol-api/src/models"
 	"go-fcontrol-api/src/services"
+	"log/slog"
 	"net/http"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 )
 
 type CategoryController struct {
-	service services.CategoryService
+	service *services.CategoryService
 }
 
-func NewCategoryController() *CategoryController {
-	return &CategoryController{
-		service: *services.NewCategoryService(),
-	}
+func NewCategoryController(service *services.CategoryService) *CategoryController {
+	return &CategoryController{service: service}
 }
 
 func (cc *CategoryController) GetCategory(c *gin.Context) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
 	defer cancel()
 
 	userID, ok := middlewares.CurrentUserID(c)
@@ -32,21 +32,10 @@ func (cc *CategoryController) GetCategory(c *gin.Context) {
 		return
 	}
 
-	var filter models.Category
-	if err := c.ShouldBindQuery(&filter); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"error":   "Invalid input binding",
-			"message": err.Error(),
-		})
-		return
-	}
-	filter.UserId = userID
-
-	categories, err := cc.service.GetCategory(ctx, filter)
+	categories, err := cc.service.GetCategory(ctx, userID, c.Query("name"), c.Query("type"))
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{
-			"message": err.Error(),
-		})
+		slog.Error("List categories failed", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Error to list categories"})
 		return
 	}
 
@@ -57,7 +46,7 @@ func (cc *CategoryController) GetCategory(c *gin.Context) {
 }
 
 func (cc *CategoryController) CreateCategory(c *gin.Context) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
 	defer cancel()
 
 	userID, ok := middlewares.CurrentUserID(c)
@@ -74,14 +63,11 @@ func (cc *CategoryController) CreateCategory(c *gin.Context) {
 		})
 		return
 	}
-	category.UserId = userID
+	category.UserID = userID
 
 	res, err := cc.service.CreateCategory(ctx, category)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{
-			"error":   "Failed to create category",
-			"message": err.Error(),
-		})
+		writeCategoryError(c, err, "Failed to create category")
 		return
 	}
 
@@ -92,8 +78,20 @@ func (cc *CategoryController) CreateCategory(c *gin.Context) {
 }
 
 func (cc *CategoryController) UpdateCategory(c *gin.Context) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
 	defer cancel()
+
+	id, err := uuid.Parse(c.Param("id"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid category id"})
+		return
+	}
+
+	userID, ok := middlewares.CurrentUserID(c)
+	if !ok {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "Unauthorized"})
+		return
+	}
 
 	var input models.Category
 	if err := c.ShouldBindJSON(&input); err != nil {
@@ -104,23 +102,9 @@ func (cc *CategoryController) UpdateCategory(c *gin.Context) {
 		return
 	}
 
-	userID, ok := middlewares.CurrentUserID(c)
-	if !ok {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "Unauthorized"})
-		return
-	}
-
-	res, err := cc.service.UpdateCategory(ctx, userID, c.Param("id"), input)
+	res, err := cc.service.UpdateCategory(ctx, userID, id, input)
 	if err != nil {
-		if errors.Is(err, services.ErrInvalidID) {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-			return
-		}
-		if errors.Is(err, services.ErrCategoryNotFound) {
-			c.JSON(http.StatusNotFound, gin.H{"error": "Category not found"})
-			return
-		}
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Error to update category"})
+		writeCategoryError(c, err, "Error to update category")
 		return
 	}
 
@@ -131,8 +115,14 @@ func (cc *CategoryController) UpdateCategory(c *gin.Context) {
 }
 
 func (cc *CategoryController) DeleteCategory(c *gin.Context) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
 	defer cancel()
+
+	id, err := uuid.Parse(c.Param("id"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid category id"})
+		return
+	}
 
 	userID, ok := middlewares.CurrentUserID(c)
 	if !ok {
@@ -140,18 +130,27 @@ func (cc *CategoryController) DeleteCategory(c *gin.Context) {
 		return
 	}
 
-	if err := cc.service.DeleteCategory(ctx, userID, c.Param("id")); err != nil {
-		if errors.Is(err, services.ErrInvalidID) {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-			return
-		}
-		if errors.Is(err, services.ErrCategoryNotFound) {
-			c.JSON(http.StatusNotFound, gin.H{"error": "Category not found"})
-			return
-		}
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Error to delete category"})
+	if err := cc.service.DeleteCategory(ctx, userID, id); err != nil {
+		writeCategoryError(c, err, "Error to delete category")
 		return
 	}
 
 	c.Status(http.StatusNoContent)
+}
+
+// writeCategoryError mapeia erros do service para HTTP. Erros internos são logados aqui, uma vez.
+func writeCategoryError(c *gin.Context, err error, message string) {
+	var validationErr *services.ValidationError
+	switch {
+	case errors.As(err, &validationErr):
+		c.JSON(http.StatusUnprocessableEntity, gin.H{
+			"error":  "Validation failed",
+			"fields": validationErr.Fields,
+		})
+	case errors.Is(err, services.ErrCategoryNotFound):
+		c.JSON(http.StatusNotFound, gin.H{"error": "Category not found"})
+	default:
+		slog.Error(message, "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": message})
+	}
 }

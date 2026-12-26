@@ -61,12 +61,12 @@ func TestBuildScheduleCardInstallmentsFollowInvoices(t *testing.T) {
 	card := models.CreditCard{ClosingDay: 10, DueDay: 20}
 	inv := &cardInvoice{card: card, firstDue: invoiceDueMonth(invoiceCloseMonth(purchase, card.ClosingDay), card)}
 
-	tx := models.Transaction{Amount: 100, InstallmentCount: 3}
+	tx := models.Transaction{AmountCents: 10000, InstallmentCount: 3}
 	got := buildSchedule(tx, inv, nil)
 
 	wantInvoices := []string{"2027-01", "2027-02", "2027-03"}
 	wantDues := []string{"2027-01-20", "2027-02-20", "2027-03-20"}
-	wantAmounts := []float64{33.33, 33.33, 33.34}
+	wantAmounts := []int64{3333, 3333, 3334}
 	if len(got) != len(wantInvoices) {
 		t.Fatalf("len(installments) = %d, want %d", len(got), len(wantInvoices))
 	}
@@ -78,13 +78,13 @@ func TestBuildScheduleRetroactiveInvoiceMonth(t *testing.T) {
 	card := models.CreditCard{ClosingDay: 3, DueDay: 10}
 	inv := &cardInvoice{card: card, firstDue: time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)}
 
-	tx := models.Transaction{Amount: 60, InstallmentCount: 2}
+	tx := models.Transaction{AmountCents: 6000, InstallmentCount: 2}
 	got := buildSchedule(tx, inv, nil)
 
-	checkCardSchedule(t, got, []string{"2026-11", "2026-12"}, []string{"2026-11-10", "2026-12-10"}, []float64{30, 30})
+	checkCardSchedule(t, got, []string{"2026-11", "2026-12"}, []string{"2026-11-10", "2026-12-10"}, []int64{3000, 3000})
 }
 
-func checkCardSchedule(t *testing.T, got []models.Installment, wantInvoices, wantDues []string, wantAmounts []float64) {
+func checkCardSchedule(t *testing.T, got []models.Installment, wantInvoices, wantDues []string, wantAmounts []int64) {
 	t.Helper()
 	if len(got) != len(wantInvoices) {
 		t.Fatalf("len(installments) = %d, want %d", len(got), len(wantInvoices))
@@ -96,8 +96,8 @@ func checkCardSchedule(t *testing.T, got []models.Installment, wantInvoices, wan
 		if d := inst.DueDate.Format("2006-01-02"); d != wantDues[i] {
 			t.Errorf("parcela %d due_date = %s, want %s", i+1, d, wantDues[i])
 		}
-		if inst.Amount != wantAmounts[i] {
-			t.Errorf("parcela %d amount = %v, want %v", i+1, inst.Amount, wantAmounts[i])
+		if inst.AmountCents != wantAmounts[i] {
+			t.Errorf("parcela %d amount_cents = %v, want %v", i+1, inst.AmountCents, wantAmounts[i])
 		}
 	}
 }

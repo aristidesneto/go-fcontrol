@@ -6,6 +6,7 @@ import (
 	"go-fcontrol-api/src/middlewares"
 	"go-fcontrol-api/src/models"
 	"go-fcontrol-api/src/services"
+	"log/slog"
 	"net/http"
 	"time"
 
@@ -13,19 +14,17 @@ import (
 )
 
 type TransactionController struct {
-	service services.TransactionService
+	service *services.TransactionService
 }
 
-func NewTransactionController() *TransactionController {
-	return &TransactionController{
-		service: *services.NewTransactionService(),
-	}
+func NewTransactionController(service *services.TransactionService) *TransactionController {
+	return &TransactionController{service: service}
 }
 
-// GetTransaction aceita os filtros opcionais na query string: user_id, category_id, type,
+// GetTransaction aceita os filtros opcionais na query string: category_id, type,
 // month (YYYY-MM) e name. Sem type retorna despesas; sem month retorna o mês atual.
-func (cc *TransactionController) GetTransaction(c *gin.Context) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+func (tc *TransactionController) GetTransaction(c *gin.Context) {
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
 	defer cancel()
 
 	userID, ok := middlewares.CurrentUserID(c)
@@ -34,28 +33,25 @@ func (cc *TransactionController) GetTransaction(c *gin.Context) {
 		return
 	}
 
-	filter := services.TransactionFilter{
-		UserID:     userID.Hex(),
+	transactions, err := tc.service.GetTransactions(ctx, services.TransactionFilter{
+		UserID:     userID,
 		CategoryID: c.Query("category_id"),
 		Type:       c.Query("type"),
 		Month:      c.Query("month"),
 		Name:       c.Query("name"),
-	}
-
-	transactions, err := cc.service.GetTransactions(ctx, filter)
+	})
 	if err != nil {
 		transactionError(c, err)
 		return
 	}
-
 	c.JSON(http.StatusOK, gin.H{
 		"message": "ok",
 		"data":    transactions,
 	})
 }
 
-func (cc *TransactionController) GetTransactionByID(c *gin.Context) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+func (tc *TransactionController) GetTransactionByID(c *gin.Context) {
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
 	defer cancel()
 
 	userID, ok := middlewares.CurrentUserID(c)
@@ -64,20 +60,19 @@ func (cc *TransactionController) GetTransactionByID(c *gin.Context) {
 		return
 	}
 
-	transaction, err := cc.service.GetTransactionByID(ctx, userID, c.Param("id"))
+	transaction, err := tc.service.GetTransactionByID(ctx, userID, c.Param("id"))
 	if err != nil {
 		transactionError(c, err)
 		return
 	}
-
 	c.JSON(http.StatusOK, gin.H{
 		"message": "ok",
 		"data":    transaction,
 	})
 }
 
-func (cc *TransactionController) CreateTransaction(c *gin.Context) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+func (tc *TransactionController) CreateTransaction(c *gin.Context) {
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
 	defer cancel()
 
 	userID, ok := middlewares.CurrentUserID(c)
@@ -86,30 +81,25 @@ func (cc *TransactionController) CreateTransaction(c *gin.Context) {
 		return
 	}
 
-	var input models.Transaction
+	var input models.TransactionInput
 	if err := c.ShouldBindJSON(&input); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"error":   "Invalid JSON payload",
-			"details": err.Error(),
-		})
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request body"})
 		return
 	}
-	input.UserId = userID
 
-	res, err := cc.service.CreateTransaction(ctx, input)
+	transaction, err := tc.service.CreateTransaction(ctx, userID, input)
 	if err != nil {
 		transactionError(c, err)
 		return
 	}
-
 	c.JSON(http.StatusCreated, gin.H{
-		"message": "Transaction created successfully",
-		"data":    res,
+		"message": "Transaction created",
+		"data":    transaction,
 	})
 }
 
-func (cc *TransactionController) UpdateTransaction(c *gin.Context) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+func (tc *TransactionController) UpdateTransaction(c *gin.Context) {
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
 	defer cancel()
 
 	userID, ok := middlewares.CurrentUserID(c)
@@ -118,29 +108,25 @@ func (cc *TransactionController) UpdateTransaction(c *gin.Context) {
 		return
 	}
 
-	var input models.Transaction
+	var input models.TransactionInput
 	if err := c.ShouldBindJSON(&input); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"error":   "Invalid JSON payload",
-			"details": err.Error(),
-		})
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request body"})
 		return
 	}
 
-	res, err := cc.service.UpdateTransaction(ctx, userID, c.Param("id"), input)
+	transaction, err := tc.service.UpdateTransaction(ctx, userID, c.Param("id"), input)
 	if err != nil {
 		transactionError(c, err)
 		return
 	}
-
 	c.JSON(http.StatusOK, gin.H{
-		"message": "Transaction updated successfully",
-		"data":    res,
+		"message": "Transaction updated",
+		"data":    transaction,
 	})
 }
 
-func (cc *TransactionController) DeleteTransaction(c *gin.Context) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+func (tc *TransactionController) DeleteTransaction(c *gin.Context) {
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
 	defer cancel()
 
 	userID, ok := middlewares.CurrentUserID(c)
@@ -149,11 +135,10 @@ func (cc *TransactionController) DeleteTransaction(c *gin.Context) {
 		return
 	}
 
-	if err := cc.service.DeleteTransaction(ctx, userID, c.Param("id")); err != nil {
+	if err := tc.service.DeleteTransaction(ctx, userID, c.Param("id")); err != nil {
 		transactionError(c, err)
 		return
 	}
-
 	c.Status(http.StatusNoContent)
 }
 
@@ -167,13 +152,11 @@ func transactionError(c *gin.Context, err error) {
 			"fields": validationErr.Fields,
 		})
 	case errors.Is(err, services.ErrInvalidID):
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid transaction id"})
 	case errors.Is(err, services.ErrTransactionNotFound):
-		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
+		c.JSON(http.StatusNotFound, gin.H{"error": "Transaction not found"})
 	default:
-		c.JSON(http.StatusInternalServerError, gin.H{
-			"error":   "Transaction operation failed",
-			"message": err.Error(),
-		})
+		slog.Error("Transaction request failed", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Internal server error"})
 	}
 }

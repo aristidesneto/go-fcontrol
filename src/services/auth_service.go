@@ -13,7 +13,7 @@ import (
 	"log/slog"
 	"time"
 
-	"go.mongodb.org/mongo-driver/v2/bson"
+	"github.com/google/uuid"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -38,14 +38,14 @@ type AuthTokens struct {
 
 type authUserStore interface {
 	FindUserByEmail(ctx context.Context, email string) (models.User, error)
-	FindUserByID(ctx context.Context, id bson.ObjectID) (models.UserResponse, error)
+	FindUserByID(ctx context.Context, id uuid.UUID) (models.UserResponse, error)
 }
 
 type refreshTokenStore interface {
 	Insert(ctx context.Context, token models.RefreshToken) error
 	FindByHash(ctx context.Context, hash string) (models.RefreshToken, error)
-	RevokeIfActive(ctx context.Context, id bson.ObjectID, at time.Time) (bool, error)
-	RevokeFamily(ctx context.Context, familyID bson.ObjectID, at time.Time) error
+	RevokeIfActive(ctx context.Context, id uuid.UUID, at time.Time) (bool, error)
+	RevokeFamily(ctx context.Context, familyID uuid.UUID, at time.Time) error
 }
 
 type AuthService struct {
@@ -89,8 +89,12 @@ func (s *AuthService) Login(ctx context.Context, email, password string) (AuthTo
 		return AuthTokens{}, fmt.Errorf("compare password: %w", err)
 	}
 
+	familyID, err := uuid.NewV7()
+	if err != nil {
+		return AuthTokens{}, fmt.Errorf("generate family id: %w", err)
+	}
 	now := s.now()
-	return s.issue(ctx, user.ID, bson.NewObjectID(), now)
+	return s.issue(ctx, user.ID, familyID, now)
 }
 
 // Refresh rotaciona o refresh token: o atual é revogado e um novo é emitido na mesma família.
@@ -113,7 +117,7 @@ func (s *AuthService) Refresh(ctx context.Context, raw string) (AuthTokens, erro
 		if err := s.revokeFamily(ctx, stored.FamilyID, now); err != nil {
 			return AuthTokens{}, err
 		}
-		slog.Warn("Refresh token reuse detected, session revoked", "user_id", stored.UserID.Hex())
+		slog.Warn("Refresh token reuse detected, session revoked", "user_id", stored.UserID.String())
 		return AuthTokens{}, ErrInvalidRefreshToken
 	}
 	if !now.Before(stored.ExpiresAt) {
@@ -152,7 +156,7 @@ func (s *AuthService) Logout(ctx context.Context, raw string) error {
 }
 
 // Me devolve o usuário autenticado. Usuário removido após o login vira ErrUserNotFound.
-func (s *AuthService) Me(ctx context.Context, userID bson.ObjectID) (models.UserResponse, error) {
+func (s *AuthService) Me(ctx context.Context, userID uuid.UUID) (models.UserResponse, error) {
 	user, err := s.users.FindUserByID(ctx, userID)
 	if errors.Is(err, repositories.ErrNotFound) {
 		return models.UserResponse{}, ErrUserNotFound
@@ -163,7 +167,7 @@ func (s *AuthService) Me(ctx context.Context, userID bson.ObjectID) (models.User
 	return user, nil
 }
 
-func (s *AuthService) issue(ctx context.Context, userID, familyID bson.ObjectID, now time.Time) (AuthTokens, error) {
+func (s *AuthService) issue(ctx context.Context, userID, familyID uuid.UUID, now time.Time) (AuthTokens, error) {
 	access, err := s.tokens.IssueAccess(userID, now)
 	if err != nil {
 		return AuthTokens{}, fmt.Errorf("sign access token: %w", err)
@@ -174,7 +178,13 @@ func (s *AuthService) issue(ctx context.Context, userID, familyID bson.ObjectID,
 		return AuthTokens{}, err
 	}
 
+	id, err := uuid.NewV7()
+	if err != nil {
+		return AuthTokens{}, fmt.Errorf("generate refresh token id: %w", err)
+	}
+
 	err = s.refresh.Insert(ctx, models.RefreshToken{
+		ID:        id,
 		UserID:    userID,
 		FamilyID:  familyID,
 		TokenHash: hashRefreshToken(raw),
@@ -188,7 +198,7 @@ func (s *AuthService) issue(ctx context.Context, userID, familyID bson.ObjectID,
 	return AuthTokens{AccessToken: access, RefreshToken: raw}, nil
 }
 
-func (s *AuthService) revokeFamily(ctx context.Context, familyID bson.ObjectID, at time.Time) error {
+func (s *AuthService) revokeFamily(ctx context.Context, familyID uuid.UUID, at time.Time) error {
 	if err := s.refresh.RevokeFamily(ctx, familyID, at); err != nil {
 		return fmt.Errorf("revoke session: %w", err)
 	}

@@ -3,14 +3,15 @@ package services
 import (
 	"context"
 	"errors"
+	"fmt"
 	"go-fcontrol-api/src/models"
 	"go-fcontrol-api/src/repositories"
+	"log/slog"
 	"strings"
 	"time"
 	"unicode/utf8"
 
-	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.mongodb.org/mongo-driver/v2/mongo"
+	"github.com/google/uuid"
 )
 
 const (
@@ -23,36 +24,33 @@ var (
 	ErrCreditCardInUse    = errors.New("credit card is linked to transactions")
 )
 
+// creditCardStore é o que o service precisa do repositório de cartões.
+type creditCardStore interface {
+	ListCreditCards(ctx context.Context, userID uuid.UUID, limit int) ([]models.CreditCard, error)
+	FindByID(ctx context.Context, id, userID uuid.UUID) (models.CreditCard, error)
+	InsertCreditCard(ctx context.Context, card models.CreditCard) error
+	UpdateCreditCard(ctx context.Context, card models.CreditCard) (models.CreditCard, error)
+	DeleteCreditCard(ctx context.Context, id, userID uuid.UUID) error
+}
+
 type CreditCardService struct {
-	repo            repositories.CreditCardRepository
-	transactionRepo repositories.TransactionRepository
+	repo creditCardStore
 }
 
-func NewCreditCardService() *CreditCardService {
-	return &CreditCardService{
-		repo:            *repositories.NewCreditCardRepository(),
-		transactionRepo: *repositories.NewTransactionRepository(),
-	}
+func NewCreditCardService(repo creditCardStore) *CreditCardService {
+	return &CreditCardService{repo: repo}
 }
 
-func (s *CreditCardService) ListCreditCards(ctx context.Context, userID string) ([]models.CreditCard, error) {
-	uid, err := requiredUserID(userID)
-	if err != nil {
-		return nil, err
-	}
-	return s.repo.ListCreditCards(ctx, uid, maxCreditCardList)
+func (s *CreditCardService) ListCreditCards(ctx context.Context, userID uuid.UUID) ([]models.CreditCard, error) {
+	return s.repo.ListCreditCards(ctx, userID, maxCreditCardList)
 }
 
-func (s *CreditCardService) GetCreditCard(ctx context.Context, userID, id string) (models.CreditCard, error) {
-	uid, err := requiredUserID(userID)
-	if err != nil {
-		return models.CreditCard{}, err
+func (s *CreditCardService) GetCreditCard(ctx context.Context, userID, id uuid.UUID) (models.CreditCard, error) {
+	card, err := s.repo.FindByID(ctx, id, userID)
+	if errors.Is(err, repositories.ErrNotFound) {
+		return models.CreditCard{}, ErrCreditCardNotFound
 	}
-	oid, err := parseID("id", id)
-	if err != nil {
-		return models.CreditCard{}, err
-	}
-	return s.findCard(ctx, oid, uid)
+	return card, err
 }
 
 func (s *CreditCardService) CreateCreditCard(ctx context.Context, input models.CreditCardInput) (models.CreditCard, error) {
@@ -61,7 +59,12 @@ func (s *CreditCardService) CreateCreditCard(ctx context.Context, input models.C
 		return models.CreditCard{}, err
 	}
 
+	id, err := uuid.NewV7()
+	if err != nil {
+		return models.CreditCard{}, fmt.Errorf("generate credit card id: %w", err)
+	}
 	card := models.CreditCard{
+		ID:         id,
 		UserID:     input.UserID,
 		Name:       input.Name,
 		ClosingDay: input.ClosingDay,
@@ -69,21 +72,16 @@ func (s *CreditCardService) CreateCreditCard(ctx context.Context, input models.C
 		LimitCents: input.LimitCents,
 		CreatedAt:  time.Now().UTC(),
 	}
-	res, err := s.repo.InsertCreditCard(ctx, card)
-	if err != nil {
+	if err := s.repo.InsertCreditCard(ctx, card); err != nil {
 		return models.CreditCard{}, err
 	}
-	card.ID = res.InsertedID.(bson.ObjectID)
-
+	slog.Info("Credit card created", "id", id.String())
 	return card, nil
 }
 
 // UpdateCreditCard substitui os campos editáveis (PUT). O dono não muda.
-func (s *CreditCardService) UpdateCreditCard(ctx context.Context, id string, input models.CreditCardInput) (models.CreditCard, error) {
-	oid, err := parseID("id", id)
-	if err != nil {
-		return models.CreditCard{}, err
-	}
+func (s *CreditCardService) UpdateCreditCard(ctx context.Context, userID, id uuid.UUID, input models.CreditCardInput) (models.CreditCard, error) {
+	input.UserID = userID
 	input.Name = strings.TrimSpace(input.Name)
 	if err := validateCreditCardInput(input); err != nil {
 		return models.CreditCard{}, err
@@ -91,68 +89,31 @@ func (s *CreditCardService) UpdateCreditCard(ctx context.Context, id string, inp
 
 	now := time.Now().UTC()
 	card := models.CreditCard{
-		ID:         oid,
-		UserID:     input.UserID,
+		ID:         id,
+		UserID:     userID,
 		Name:       input.Name,
 		ClosingDay: input.ClosingDay,
 		DueDay:     input.DueDay,
 		LimitCents: input.LimitCents,
 		UpdatedAt:  &now,
 	}
-	res, err := s.repo.UpdateCreditCard(ctx, card)
-	if err != nil {
-		return models.CreditCard{}, err
-	}
-	if res.MatchedCount == 0 {
+	updated, err := s.repo.UpdateCreditCard(ctx, card)
+	if errors.Is(err, repositories.ErrNotFound) {
 		return models.CreditCard{}, ErrCreditCardNotFound
 	}
-
-	return s.findCard(ctx, oid, input.UserID)
+	return updated, err
 }
 
-// DeleteCreditCard recusa a remoção quando há lançamentos vinculados, para não deixar referências órfãs.
-func (s *CreditCardService) DeleteCreditCard(ctx context.Context, userID, id string) error {
-	uid, err := requiredUserID(userID)
-	if err != nil {
-		return err
-	}
-	oid, err := parseID("id", id)
-	if err != nil {
-		return err
-	}
-
-	linked, err := s.transactionRepo.CountByCreditCard(ctx, uid, oid)
-	if err != nil {
-		return err
-	}
-	if linked > 0 {
+// DeleteCreditCard remove o cartão. O banco recusa a remoção quando há lançamentos vinculados (FK RESTRICT).
+func (s *CreditCardService) DeleteCreditCard(ctx context.Context, userID, id uuid.UUID) error {
+	err := s.repo.DeleteCreditCard(ctx, id, userID)
+	switch {
+	case errors.Is(err, repositories.ErrNotFound):
+		return ErrCreditCardNotFound
+	case errors.Is(err, repositories.ErrInUse):
 		return ErrCreditCardInUse
 	}
-
-	res, err := s.repo.DeleteCreditCard(ctx, oid, uid)
-	if err != nil {
-		return err
-	}
-	if res.DeletedCount == 0 {
-		return ErrCreditCardNotFound
-	}
-	return nil
-}
-
-func (s *CreditCardService) findCard(ctx context.Context, id, userID bson.ObjectID) (models.CreditCard, error) {
-	card, err := s.repo.FindByID(ctx, id, userID)
-	if errors.Is(err, mongo.ErrNoDocuments) {
-		return models.CreditCard{}, ErrCreditCardNotFound
-	}
-	return card, err
-}
-
-// requiredUserID converte user_id da query string; ausente é erro de validação, inválido é ErrInvalidID.
-func requiredUserID(userID string) (bson.ObjectID, error) {
-	if userID == "" {
-		return bson.ObjectID{}, &ValidationError{Fields: []FieldError{{Field: "user_id", Message: "user_id is required"}}}
-	}
-	return parseID("user_id", userID)
+	return err
 }
 
 func validateCreditCardInput(in models.CreditCardInput) error {
@@ -161,7 +122,7 @@ func validateCreditCardInput(in models.CreditCardInput) error {
 		fields = append(fields, FieldError{Field: field, Message: message})
 	}
 
-	if in.UserID.IsZero() {
+	if in.UserID == uuid.Nil {
 		add("user_id", "user_id is required")
 	}
 	switch {

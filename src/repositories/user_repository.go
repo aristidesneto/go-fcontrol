@@ -3,65 +3,75 @@ package repositories
 import (
 	"context"
 	"errors"
-	"go-fcontrol-api/src/configs"
+	"fmt"
 	"go-fcontrol-api/src/models"
-	"log/slog"
 
-	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.mongodb.org/mongo-driver/v2/mongo"
-	"go.mongodb.org/mongo-driver/v2/mongo/options"
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// ErrNotFound indica que nenhum documento correspondeu à busca.
+// ErrNotFound indica que nenhum registro correspondeu à busca.
 var ErrNotFound = errors.New("repositories: not found")
 
+// ErrEmailTaken indica que o e-mail já está cadastrado.
+var ErrEmailTaken = errors.New("repositories: email already registered")
+
+const usersEmailConstraint = "users_email_key"
+
 type UserRepository struct {
-	collection *mongo.Collection
+	db *pgxpool.Pool
 }
 
-func NewUserRepository() *UserRepository {
-	return &UserRepository{
-		collection: configs.MongoDatabase.Collection("users"),
+func NewUserRepository(db *pgxpool.Pool) *UserRepository {
+	return &UserRepository{db: db}
+}
+
+// CreateUser grava o usuário. E-mail duplicado retorna ErrEmailTaken.
+func (r *UserRepository) CreateUser(ctx context.Context, user models.User) error {
+	_, err := r.db.Exec(ctx,
+		`INSERT INTO users (id, name, email, password_hash, created_at) VALUES ($1, $2, $3, $4, $5)`,
+		user.ID, user.Name, user.Email, user.PasswordHash, user.CreatedAt,
+	)
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.ConstraintName == usersEmailConstraint {
+		return ErrEmailTaken
 	}
-}
-
-// EnsureIndexes cria o índice único de e-mail. Deve rodar na inicialização.
-func (r *UserRepository) EnsureIndexes(ctx context.Context) error {
-	_, err := r.collection.Indexes().CreateOne(ctx, mongo.IndexModel{
-		Keys:    bson.D{{Key: "email", Value: 1}},
-		Options: options.Index().SetUnique(true).SetName("uniq_email"),
-	})
-	return err
-}
-
-func (r *UserRepository) CreateUser(ctx context.Context, user models.User) (*mongo.InsertOneResult, error) {
-	slog.Debug("Creating user", "email", user.Email)
-	res, err := r.collection.InsertOne(ctx, user)
 	if err != nil {
-		slog.Debug("Error to create user", "error", err)
-		return nil, err
+		return fmt.Errorf("insert user: %w", err)
 	}
-
-	return res, nil
+	return nil
 }
 
 // FindUserByEmail retorna o usuário completo, inclusive password_hash. Uso restrito ao login.
 func (r *UserRepository) FindUserByEmail(ctx context.Context, email string) (models.User, error) {
 	var user models.User
-	err := r.collection.FindOne(ctx, bson.M{"email": email}).Decode(&user)
-	if errors.Is(err, mongo.ErrNoDocuments) {
-		return user, ErrNotFound
+	err := r.db.QueryRow(ctx,
+		`SELECT id, name, email, password_hash, created_at FROM users WHERE email = $1`,
+		email,
+	).Scan(&user.ID, &user.Name, &user.Email, &user.PasswordHash, &user.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return models.User{}, ErrNotFound
 	}
-	return user, err
+	if err != nil {
+		return models.User{}, fmt.Errorf("find user by email: %w", err)
+	}
+	return user, nil
 }
 
-// FindUserByID retorna o usuário sem password_hash.
-func (r *UserRepository) FindUserByID(ctx context.Context, id bson.ObjectID) (models.UserResponse, error) {
+// FindUserByID retorna o usuário sem password_hash (o tipo de retorno não possui o campo).
+func (r *UserRepository) FindUserByID(ctx context.Context, id uuid.UUID) (models.UserResponse, error) {
 	var user models.UserResponse
-	opts := options.FindOne().SetProjection(bson.M{"password_hash": 0})
-	err := r.collection.FindOne(ctx, bson.M{"_id": id}, opts).Decode(&user)
-	if errors.Is(err, mongo.ErrNoDocuments) {
-		return user, ErrNotFound
+	err := r.db.QueryRow(ctx,
+		`SELECT id, name, email FROM users WHERE id = $1`,
+		id,
+	).Scan(&user.ID, &user.Name, &user.Email)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return models.UserResponse{}, ErrNotFound
 	}
-	return user, err
+	if err != nil {
+		return models.UserResponse{}, fmt.Errorf("find user by id: %w", err)
+	}
+	return user, nil
 }

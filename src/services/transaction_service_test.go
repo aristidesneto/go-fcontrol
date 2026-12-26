@@ -1,9 +1,43 @@
 package services
 
 import (
+	"context"
 	"testing"
 	"time"
+
+	"github.com/google/uuid"
+
+	"go-fcontrol-api/src/models"
+	"go-fcontrol-api/src/repositories"
 )
+
+// transactionListSpy registra a query recebida pelo store de lançamentos.
+type transactionListSpy struct {
+	transactionStore
+	query repositories.TransactionQuery
+}
+
+func (s *transactionListSpy) ListTransactions(_ context.Context, q repositories.TransactionQuery) ([]models.Transaction, error) {
+	s.query = q
+	return nil, nil
+}
+
+func TestGetTransactionsPassesMonthToStore(t *testing.T) {
+	store := &transactionListSpy{}
+	svc := NewTransactionService(store, nil, nil)
+
+	if _, err := svc.GetTransactions(context.Background(), TransactionFilter{UserID: uuid.New(), Month: "2027-01"}); err != nil {
+		t.Fatalf("GetTransactions() error = %v", err)
+	}
+	if store.query.Month != "2027-01" {
+		t.Fatalf("query.Month = %q, want 2027-01", store.query.Month)
+	}
+	wantStart := time.Date(2027, 1, 1, 0, 0, 0, 0, financeLocation)
+	wantEnd := time.Date(2027, 2, 1, 0, 0, 0, 0, financeLocation)
+	if !store.query.Start.Equal(wantStart) || !store.query.End.Equal(wantEnd) {
+		t.Fatalf("query range = [%v, %v), want [%v, %v)", store.query.Start, store.query.End, wantStart, wantEnd)
+	}
+}
 
 func TestMonthRange(t *testing.T) {
 	// 2026-01-01 01:00 UTC ainda é 31/12/2025 em São Paulo (UTC-3).

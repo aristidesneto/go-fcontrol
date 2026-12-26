@@ -9,7 +9,7 @@ import (
 	"go-fcontrol-api/src/models"
 	"go-fcontrol-api/src/repositories"
 
-	"go.mongodb.org/mongo-driver/v2/bson"
+	"github.com/google/uuid"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -29,7 +29,7 @@ func (f *fakeAuthUsers) FindUserByEmail(_ context.Context, email string) (models
 	return u, nil
 }
 
-func (f *fakeAuthUsers) FindUserByID(_ context.Context, id bson.ObjectID) (models.UserResponse, error) {
+func (f *fakeAuthUsers) FindUserByID(_ context.Context, id uuid.UUID) (models.UserResponse, error) {
 	for _, u := range f.byEmail {
 		if u.ID == id {
 			return models.UserResponse{ID: u.ID, Name: u.Name, Email: u.Email}, nil
@@ -45,7 +45,7 @@ type fakeRefreshStore struct {
 }
 
 func (f *fakeRefreshStore) Insert(_ context.Context, t models.RefreshToken) error {
-	t.ID = bson.NewObjectID()
+	t.ID = uuid.New()
 	f.tokens[t.TokenHash] = t
 	return nil
 }
@@ -58,7 +58,7 @@ func (f *fakeRefreshStore) FindByHash(_ context.Context, hash string) (models.Re
 	return t, nil
 }
 
-func (f *fakeRefreshStore) RevokeIfActive(_ context.Context, id bson.ObjectID, at time.Time) (bool, error) {
+func (f *fakeRefreshStore) RevokeIfActive(_ context.Context, id uuid.UUID, at time.Time) (bool, error) {
 	if f.forceRevokeLost {
 		return false, nil
 	}
@@ -72,7 +72,7 @@ func (f *fakeRefreshStore) RevokeIfActive(_ context.Context, id bson.ObjectID, a
 	return false, nil
 }
 
-func (f *fakeRefreshStore) RevokeFamily(_ context.Context, familyID bson.ObjectID, at time.Time) error {
+func (f *fakeRefreshStore) RevokeFamily(_ context.Context, familyID uuid.UUID, at time.Time) error {
 	for hash, t := range f.tokens {
 		if t.FamilyID == familyID && t.RevokedAt == nil {
 			t.RevokedAt = &at
@@ -86,7 +86,7 @@ type authFixture struct {
 	svc      *AuthService
 	tokens   *TokenService
 	refresh  *fakeRefreshStore
-	userID   bson.ObjectID
+	userID   uuid.UUID
 	password string
 	clock    *time.Time
 }
@@ -98,7 +98,7 @@ func newAuthFixture(t *testing.T) *authFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	userID := bson.NewObjectID()
+	userID := uuid.New()
 	users := &fakeAuthUsers{byEmail: map[string]models.User{
 		"ana@example.com": {ID: userID, Name: "Ana", Email: "ana@example.com", PasswordHash: string(hash)},
 	}}

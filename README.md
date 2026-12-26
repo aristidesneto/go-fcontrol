@@ -2,49 +2,57 @@
 
 > WIP
 
-API REST do **Controle de Finanças** (Fcontrol): cadastro de usuários, categorias e lançamentos financeiros (receitas, despesas e transferências), persistidos em MongoDB.
+API REST do **Controle de Finanças** (Fcontrol): usuários com autenticação JWT, categorias, cartões de crédito e lançamentos (receitas e despesas, à vista ou parcelados), persistidos em **PostgreSQL**.
 
-Este é o backend. O frontend (Vue 3 + TypeScript) fica em um diretório irmão, `../controle-financas-front`, e tem seu próprio README com a lista de telas e o status de integração.
+Este repositório é somente o backend. O frontend (Vue 3 + TypeScript) é um projeto separado e tem seu próprio README.
+
+O contrato completo da API está em [`openapi.yaml`](openapi.yaml), importável em Bruno, Postman e outros clientes.
 
 ## Stack
 
-- [Go](https://go.dev/) (módulo `go-fcontrol-api`, `go 1.27` no `go.mod`)
-- [Gin](https://gin-gonic.com/) 1.10 para HTTP, com `gin-contrib/cors`
-- [MongoDB Go Driver](https://github.com/mongodb/mongo-go-driver) v2 para persistência
+- [Go](https://go.dev/) 1.27 (módulo `go-fcontrol-api`)
+- [Gin](https://gin-gonic.com/) 1.10 com `gin-contrib/cors`
+- [PostgreSQL](https://www.postgresql.org/) 17 com [pgx](https://github.com/jackc/pgx) v5 (`pgxpool`)
+- [goose](https://github.com/pressly/goose) v3 para migrations SQL (declarado com `tool` no `go.mod`)
+- [golang-jwt](https://github.com/golang-jwt/jwt) v5 para o access token (HS256)
+- `golang.org/x/crypto` (bcrypt) para hash de senha
 - [godotenv](https://github.com/joho/godotenv) para carregar o `.env`
 - [air](https://github.com/air-verse/air) para recarregar o servidor em desenvolvimento
-- Docker e Docker Compose para subir API e MongoDB
+- Docker e Docker Compose
 
 ## Estrutura
 
 ```
 .
-├── main.go                  # Bootstrap: config, logger, MongoDB, CORS, servidor HTTP e shutdown gracioso
+├── main.go                  # Bootstrap: .env, logger, PostgreSQL, CORS, limpeza de refresh tokens, shutdown gracioso
+├── migrations/              # Migrations SQL (goose)
 ├── src/
-│   ├── configs/             # Leitura do .env, logger (slog/JSON), conexão com MongoDB
-│   ├── routers/router.go    # Definição das rotas
-│   ├── controllers/         # Binding de entrada, validação e resposta HTTP
-│   ├── services/            # Regras de negócio (ex.: cálculo de parcelas)
-│   ├── repositories/        # Acesso às coleções MongoDB
-│   ├── models/              # Structs de Category, Transaction, User e UserResponse
-│   └── response/            # Estrutura de resposta genérica
-├── compose.yaml             # Serviços api (com hot reload) e mongodb
+│   ├── configs/             # Variáveis de ambiente, logger (slog), pool PostgreSQL
+│   ├── routers/router.go    # Registro de rotas e grupos (sem lógica)
+│   ├── middlewares/         # Autenticação por Bearer token
+│   ├── controllers/         # Binding de entrada, chamada do service, erro para HTTP
+│   ├── services/            # Regras de negócio: parcelas, faturas, autenticação, validação
+│   ├── repositories/        # Único ponto com SQL
+│   ├── models/              # Structs de domínio
+│   └── response/            # Formato padrão de resposta
+├── openapi.yaml             # Contrato da API (OpenAPI 3.0.3)
+├── compose.yaml             # Serviços api (com hot reload) e postgres
 ├── Dockerfile               # Imagem de desenvolvimento (golang + air)
 ├── .air.toml                # Configuração do hot reload
-├── Makefile                 # Atalhos de build e docker compose
+├── Makefile                 # Atalhos de build, Docker Compose e migrations
 └── .env.example             # Variáveis de ambiente
 ```
 
-Fluxo de uma requisição: `router` → `controller` (bind/validação) → `service` → `repository` → MongoDB.
+Fluxo de uma requisição: `router` → `controller` (bind e forma do payload) → `service` (regras) → `repository` (SQL) → PostgreSQL.
 
 ## Pré-requisitos
 
 - Docker e Docker Compose (caminho recomendado), ou
-- Go 1.27+ e uma instância do MongoDB acessível, se for rodar fora do Docker
+- Go 1.27+ e uma instância do PostgreSQL 17 acessível, se for rodar fora do Docker
 
 ## Configuração
 
-Copie o exemplo e ajuste se necessário:
+Copie o exemplo e ajuste:
 
 ```bash
 cp .env.example .env
@@ -52,108 +60,136 @@ cp .env.example .env
 
 | Variável | Descrição | Exemplo |
 | --- | --- | --- |
-| `MONGODB_URI` | String de conexão do MongoDB | `mongodb://user:pass@mongodb:27017/?retryWrites=true&w=majority` |
-| `MONGODB_DATABASE` | Nome do banco | `fcontrol` |
 | `APP_NAME` | Nome da aplicação (obrigatória na inicialização) | `fcontrol` |
+| `DATABASE_URL` | String de conexão PostgreSQL | `postgres://fcontrol:fcontrol@localhost:5432/fcontrol?sslmode=disable` |
+| `JWT_SECRET` | Segredo HS256 do access token; no mínimo 32 bytes | `troque-por-um-segredo-com-32-bytes-ou-mais` |
 | `LOG_LEVEL` | Nível de log: `debug`, `info`, `warn`, `error` (padrão `info`) | `debug` |
 
-> `LoadConfig` falha na inicialização se `.env` não existir, ou se `APP_NAME`, `MONGODB_DATABASE` ou `MONGODB_URI` estiverem vazias.
+> `LoadConfig` falha na inicialização se o `.env` não existir, se `APP_NAME` ou `DATABASE_URL` estiverem vazias, ou se `JWT_SECRET` tiver menos de 32 bytes.
 >
-> O `.env.example` não define `APP_NAME`. Adicione essa variável ao seu `.env`, senão a API não sobe.
+> Variáveis já definidas no ambiente têm precedência sobre o `.env`. O `compose.yaml` define `DATABASE_URL` apontando para o host `postgres`, que é o nome do serviço dentro do Compose.
 
 ## Como executar
 
 ### Com Docker (recomendado)
 
 ```bash
-make up       # docker compose up -d: sobe api e mongodb
-make logs     # acompanha os logs
-make down     # derruba os containers
+make up              # docker compose up -d: sobe api e postgres
+make logs            # acompanha os logs
+make down            # derruba os containers
+make migrate-up      # aplica as migrations no PostgreSQL local (localhost:5432)
 ```
 
-A API fica disponível em `http://localhost:8080`. O MongoDB roda na porta `27017` com usuário `user` e senha `pass` (definidos em `compose.yaml`).
+A API fica disponível em `http://localhost:8080`. O PostgreSQL roda na porta `5432` com usuário `fcontrol` e senha `fcontrol` (definidos em `compose.yaml`, apenas para desenvolvimento).
 
-O container `api` monta o diretório atual em `/app` e roda `air`, então alterações em arquivos `.go` recompilam o servidor automaticamente.
+O container `api` monta o diretório atual em `/app` e roda `air`, então alterações em arquivos `.go` recompilam o servidor automaticamente. As migrations **não** rodam sozinhas no container: execute `make migrate-up` após subir o banco pela primeira vez ou após criar uma migration nova. O `make migrate-up` roda no host (`go tool goose`), então exige Go instalado mesmo no fluxo com Docker.
 
 ### Localmente
 
 ```bash
 go mod download
-go build -o fcontrol .    # ou: make build
+make migrate-up
+make build           # gera ./fcontrol
 ./fcontrol
 ```
 
-Nesse caso, ajuste `MONGODB_URI` para apontar para um host acessível (ex.: `localhost`), já que `mongodb` é o nome do serviço dentro do Compose.
+O `make` não lê o `.env`. Se o PostgreSQL não estiver em `localhost:5432`, passe a URL direto (`make migrate-up DATABASE_URL=postgres://...`) ou exporte a variável.
+
+### Migrations
+
+| Comando | Ação |
+| --- | --- |
+| `make migrate-up` | Aplica as migrations pendentes |
+| `make migrate-down` | Reverte a última migration |
+| `make migrate-status` | Mostra o estado de cada migration |
+| `make migrate-create name=<nome>` | Cria um novo arquivo SQL em `migrations/` |
+
+## Autenticação
+
+- `POST /auth/login` valida e-mail e senha. Retorna `access_token` (JWT, válido por 15 minutos) no corpo e grava o refresh token (30 dias) em cookie `HttpOnly` restrito a `/auth`.
+- `POST /auth/refresh` rotaciona o refresh token. Reuso de um token já rotacionado revoga toda a família de sessões.
+- `POST /auth/logout` revoga a sessão atual.
+- `GET /auth/me` retorna o usuário autenticado.
+- Rotas de categoria, cartão e lançamento exigem `Authorization: Bearer <access_token>`. A identidade vem do token: `user_id` não é aceito no body nem na query.
+- Cadastro de usuário (`POST /user`) é público.
+- Refresh tokens expirados são removidos por uma rotina em background, na inicialização e a cada hora (`main.go`).
 
 ## Endpoints
 
-Todas as rotas respondem em JSON. Não há autenticação no backend atualmente (ver [Limitações](#limitações-conhecidas)).
+Todas as respostas são JSON. Sucesso: `{ "message": "...", "data": ... }`. Erros de entrada retornam `400`; falhas de validação de negócio retornam `422` com a lista `fields`; recurso de outro usuário retorna `404`. Detalhes de cada rota estão no `openapi.yaml`.
 
-| Método | Caminho | Descrição | Status de sucesso |
+| Método | Caminho | Auth | Descrição |
 | --- | --- | --- | --- |
-| `GET` | `/` | Mensagem de boas-vindas | `200` |
-| `GET` | `/transaction` | Lista lançamentos; filtros via query string (campos de `Transaction`) | `200` |
-| `POST` | `/transaction` | Cria lançamento (JSON) | `201` |
-| `POST` | `/user` | Cria usuário (JSON: `name`, `email`, `password`) | `200` |
-| `GET` | `/category/all` | Lista categorias; filtros via query string (`user_id`, `name`, `color`, `type`) | `200` |
-| `POST` | `/category` | Cria categoria (JSON) | `200` |
-| `PUT` | `/category/:id` | Atualiza categoria | `200` |
-| `DELETE` | `/category/:id` | Remove categoria | `204` |
+| `GET` | `/` | não | Mensagem de boas-vindas |
+| `POST` | `/user` | não | Cadastra usuário (`name`, `email`, `password`) |
+| `POST` | `/auth/login` | não | Login; retorna `access_token` |
+| `POST` | `/auth/refresh` | cookie | Rotaciona o refresh token |
+| `POST` | `/auth/logout` | cookie | Revoga a sessão |
+| `GET` | `/auth/me` | sim | Usuário autenticado |
+| `GET` | `/category/all` | sim | Lista categorias (filtros `name`, `type`) |
+| `POST` | `/category` | sim | Cria categoria |
+| `PUT` | `/category/:id` | sim | Atualiza categoria |
+| `DELETE` | `/category/:id` | sim | Remove categoria |
+| `GET` | `/credit-card` | sim | Lista cartões do usuário |
+| `GET` | `/credit-card/:id` | sim | Busca cartão |
+| `POST` | `/credit-card` | sim | Cria cartão |
+| `PUT` | `/credit-card/:id` | sim | Atualiza cartão |
+| `DELETE` | `/credit-card/:id` | sim | Remove cartão |
+| `GET` | `/transaction` | sim | Lista lançamentos (filtros de mês, tipo, categoria e nome) |
+| `GET` | `/transaction/:id` | sim | Busca lançamento com suas parcelas |
+| `POST` | `/transaction` | sim | Cria lançamento, à vista ou parcelado |
+| `PUT` | `/transaction/:id` | sim | Atualiza lançamento e recalcula parcelas |
+| `DELETE` | `/transaction/:id` | sim | Remove lançamento |
 
-Formato de sucesso: `{ "message": "ok", "data": ... }`. Erros de binding retornam `400` com `error` e `message`; falhas de validação de lançamento retornam `422` com a lista `fields`.
+### Modelo de lançamento
 
-### Modelos principais
+- Valores monetários são inteiros em centavos: `amount_cents` (ex.: `10000` = R$ 100,00). Não há ponto flutuante no contrato.
+- IDs são UUID.
+- `type`: `income` (receita) ou `expense` (despesa). `transfer` existe no enum, mas a criação aceita apenas `income` e `expense`.
+- `payment_method`: `cash`, `bank_transfer`, `credit_card`, `debit_card` ou `pix`.
+- `installment_count`: `0` ou omitido para à vista. Com parcelas, `due_date` é obrigatório e o serviço gera as parcelas (`installments`).
+- Lançamento parcelado sempre retorna o array `installments` completo.
+- Com `payment_method: credit_card`, `credit_card_id` é obrigatório e deve ser um cartão do usuário. Com qualquer outra forma de pagamento, `credit_card_id` é rejeitado.
+- `invoice_month` (`YYYY-MM`) é opcional com cartão e permite lançar em faturas retroativas. Sem ele, a fatura é calculada pela data da compra e pelo dia de fechamento do cartão. O vencimento cai no mesmo mês do fechamento quando `due_day` é maior que `closing_day`; caso contrário, no mês seguinte.
 
-**Category**
+### Listagem de lançamentos
 
-```json
-{
-  "id": "65f0...",
-  "user_id": "65ef...",
-  "name": "Alimentação",
-  "color": "#ff8800",
-  "type": "expense"
-}
-```
+`GET /transaction` aceita os parâmetros de query abaixo. Sem parâmetros, retorna despesas do mês atual (fuso `America/Sao_Paulo`).
 
-`type`: `income` ou `expense`.
+| Parâmetro | Valores | Padrão |
+| --- | --- | --- |
+| `month` | `YYYY-MM` | mês atual |
+| `type` | `expense`, `income`, `all` | `expense` |
+| `category_id` | UUID de categoria do usuário | sem filtro |
+| `name` | busca parcial, sem diferenciar maiúsculas, na descrição | sem filtro |
 
-**Transaction**
-
-Campos principais: `type` (`income`, `expense`), `amount` (> 0), `description`, `payment_method`, `transaction_date`, `due_date`, `paid`, `category_id`, `user_id`, `is_recurring`, `recurrence_end`, `installment_count` e `installments`.
-
-Tipos e formas de pagamento (`src/models/transaction.go`):
-
-- Tipo: `income`, `expense`, `transfer` (o binding aceita apenas `income` e `expense` na criação)
-- Pagamento: `cash`, `bank_transfer`, `credit_card`, `debit_card`, `pix`
-
-Regras de criação de lançamento (`src/services/transaction_service.go`):
-
-- `user_id` é obrigatório.
-- `amount` deve ser maior que zero.
-- `payment_method` é obrigatório.
-- Pagamento em `cash` não aceita parcelamento.
-- Com `installment_count > 1`, `due_date` é obrigatório; as parcelas são calculadas pelo serviço.
-
-**User**
-
-`name`, `email`, `password` na criação; a resposta devolve apenas `id`, `name` e `email` (`UserResponse`).
-
-### Exemplos
+## Exemplos
 
 ```bash
-# Criar categoria
+# 1. Cadastrar usuário
+curl -X POST http://localhost:8080/user \
+  -H "Content-Type: application/json" \
+  -d '{"name":"Ana","email":"ana@example.com","password":"senha-forte-123"}'
+
+# 2. Login: pega o access_token e grava o refresh token em cookies.txt
+curl -c cookies.txt -X POST http://localhost:8080/auth/login \
+  -H "Content-Type: application/json" \
+  -d '{"email":"ana@example.com","password":"senha-forte-123"}'
+
+# 3. Criar categoria (substitua TOKEN pelo access_token)
 curl -X POST http://localhost:8080/category \
+  -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"user_id":"65ef0000000000000000abcd","name":"Alimentação","color":"#ff8800","type":"expense"}'
+  -d '{"name":"Alimentação","color":"#ff8800","type":"expense"}'
 
-# Listar categorias de um usuário
-curl "http://localhost:8080/category/all?user_id=65ef0000000000000000abcd"
+# 4. Listar despesas do mês atual
+curl -H "Authorization: Bearer $TOKEN" http://localhost:8080/transaction
 
-# Criar lançamento
+# 5. Despesa parcelada em 3x, no cartão, com categoria da etapa 3
 curl -X POST http://localhost:8080/transaction \
+  -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"user_id":"65ef0000000000000000abcd","category_id":"65f00000000000000000beef","type":"expense","amount":120.50,"description":"Mercado","payment_method":"pix","transaction_date":"2026-12-01T00:00:00Z"}'
+  -d '{"category_id":"<uuid-da-categoria>","type":"expense","amount_cents":10000,"description":"Notebook","payment_method":"credit_card","credit_card_id":"<uuid-do-cartao>","transaction_date":"2026-12-24T12:00:00Z","due_date":"2026-12-31T12:00:00Z","installment_count":3}'
 ```
 
 ## Configuração de CORS
@@ -163,21 +199,18 @@ Em `main.go`, a origem permitida é fixa em `http://localhost:5173` (porta padr�
 ## Desenvolvimento
 
 ```bash
-make build    # compila o binário ./fcontrol
-go vet ./...  # análise estática
+make build         # compila o binário ./fcontrol
+gofmt -l .         # deve retornar vazio
+go vet ./...       # análise estática
+go test ./...      # testes unitários; testes de repositório são pulados sem TEST_DATABASE_URL
 ```
 
-Não há testes automatizados no projeto no momento.
+- Testes de repositório (`src/repositories/user_repository_test.go`) exigem `TEST_DATABASE_URL` apontando para um PostgreSQL com as migrations aplicadas.
+- `make sync-bruno-openapi` sincroniza o `openapi.yaml` com a coleção do Bruno. O caminho de destino está definido no `Makefile`.
 
 ## Limitações conhecidas
 
-- **Senhas em texto puro:** `UserService.CreateUser` grava `password` sem hash. Antes de qualquer uso real, usar bcrypt ou argon2.
-- **Sem autenticação:** não há endpoint de login nem middleware de token. Os endpoints aceitam `user_id` livremente, e o frontend já envia `Authorization: Bearer <token>`, que o backend ignora.
-- **Filtros de consulta:** os parâmetros de query são convertidos diretamente em filtro MongoDB. Não há paginação nem limite de resultados.
-- **Credenciais no `compose.yaml`:** usuário e senha do MongoDB são fixos e servem apenas para desenvolvimento.
+- **Sem paginação:** listagens têm limite máximo fixo no código (`maxTransactionsPerList`, `maxCategoryList`). Não há paginação por página ou cursor.
 - **Transferências:** `TransferTransaction` existe no modelo, mas a criação só aceita `income` e `expense`.
-- **Sem testes automatizados.**
-
-## Integração com o frontend
-
-O frontend espera a API em `VITE_API_URL` (padrão `http://localhost:8080`) e consome, hoje, apenas os endpoints de categoria. Detalhes em `../controle-financas-front/README.md`.
+- **Credenciais do `compose.yaml`:** usuário e senha do PostgreSQL são fixos e servem apenas para desenvolvimento.
+- **Sem migração de dados do MongoDB:** o banco é recriado a partir das migrations.

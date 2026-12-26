@@ -4,6 +4,7 @@ import (
 	"go-fcontrol-api/src/configs"
 	"go-fcontrol-api/src/controllers"
 	"go-fcontrol-api/src/middlewares"
+	"go-fcontrol-api/src/repositories"
 	"go-fcontrol-api/src/services"
 
 	"github.com/gin-gonic/gin"
@@ -19,7 +20,12 @@ func InitRouter(router *gin.Engine) error {
 	})
 
 	// Transactions
-	transactionController := controllers.NewTransactionController()
+	categoryRepo := repositories.NewCategoryRepository(configs.DB)
+	creditCardRepo := repositories.NewCreditCardRepository(configs.DB)
+	transactionRepo := repositories.NewTransactionRepository(configs.DB)
+	transactionController := controllers.NewTransactionController(
+		services.NewTransactionService(transactionRepo, categoryRepo, creditCardRepo),
+	)
 	expense := router.Group("/transaction", middlewares.RequireAuth(tokens))
 	{
 		expense.GET("", transactionController.GetTransaction)
@@ -29,8 +35,16 @@ func InitRouter(router *gin.Engine) error {
 		expense.DELETE("/:id", transactionController.DeleteTransaction)
 	}
 
+	// Users
+	userRepo := repositories.NewUserRepository(configs.DB)
+	userController := controllers.NewUserController(services.NewUserService(userRepo))
+	user := router.Group("/user")
+	{
+		user.POST("", userController.CreateUser)
+	}
+
 	// Auth
-	authController, err := controllers.NewAuthController(tokens)
+	authController, err := controllers.NewAuthController(tokens, userRepo, repositories.NewRefreshTokenRepository(configs.DB))
 	if err != nil {
 		return err
 	}
@@ -42,15 +56,8 @@ func InitRouter(router *gin.Engine) error {
 		auth.GET("/me", middlewares.RequireAuth(tokens), authController.Me)
 	}
 
-	// Users
-	userController := controllers.NewUserController()
-	user := router.Group("/user")
-	{
-		user.POST("", userController.CreateUser)
-	}
-
 	// Categories
-	categoryController := controllers.NewCategoryController()
+	categoryController := controllers.NewCategoryController(services.NewCategoryService(categoryRepo))
 	category := router.Group("/category", middlewares.RequireAuth(tokens))
 	{
 		category.GET("/all", categoryController.GetCategory)
@@ -60,7 +67,7 @@ func InitRouter(router *gin.Engine) error {
 	}
 
 	// Cartões de crédito
-	creditCardController := controllers.NewCreditCardController()
+	creditCardController := controllers.NewCreditCardController(services.NewCreditCardService(creditCardRepo))
 	creditCard := router.Group("/credit-card", middlewares.RequireAuth(tokens))
 	{
 		creditCard.GET("", creditCardController.GetCreditCards)

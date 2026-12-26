@@ -6,15 +6,11 @@ import (
 	"fmt"
 	"go-fcontrol-api/src/models"
 	"go-fcontrol-api/src/repositories"
-	"log/slog"
-	"math"
-	"regexp"
 	"strings"
 	"time"
 	_ "time/tzdata"
 
-	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.mongodb.org/mongo-driver/v2/mongo"
+	"github.com/google/uuid"
 )
 
 // maxInstallments limita o número de parcelas geradas por lançamento (30 anos).
@@ -39,11 +35,30 @@ func (e *ValidationError) Error() string {
 }
 
 type TransactionFilter struct {
-	UserID     string
+	UserID     uuid.UUID
 	CategoryID string
 	Type       string // "expense" (padrão), "income" ou "all"
 	Month      string // YYYY-MM; vazio usa o mês atual
 	Name       string // busca parcial, sem diferenciar maiúsculas, em description
+}
+
+// transactionStore é o que o service precisa do repositório de lançamentos.
+type transactionStore interface {
+	ListTransactions(ctx context.Context, q repositories.TransactionQuery) ([]models.Transaction, error)
+	FindTransactionByID(ctx context.Context, id, userID uuid.UUID) (models.Transaction, error)
+	CreateTransaction(ctx context.Context, t models.Transaction) error
+	ReplaceTransaction(ctx context.Context, t models.Transaction) error
+	DeleteTransaction(ctx context.Context, id, userID uuid.UUID) error
+}
+
+// categoryFinder é o que o service precisa do repositório de categorias.
+type categoryFinder interface {
+	FindByIDAndUser(ctx context.Context, id, userID uuid.UUID) (models.Category, error)
+}
+
+// creditCardFinder é o que o service precisa do repositório de cartões.
+type creditCardFinder interface {
+	FindByID(ctx context.Context, id, userID uuid.UUID) (models.CreditCard, error)
 }
 
 // financeLocation define o fuso usado para determinar o mês.
@@ -70,172 +85,146 @@ func monthRange(month string, now time.Time) (time.Time, time.Time, error) {
 }
 
 type TransactionService struct {
-	repo           repositories.TransactionRepository
-	categoryRepo   repositories.CategoryRepository
-	creditCardRepo repositories.CreditCardRepository
+	transactions transactionStore
+	categories   categoryFinder
+	cards        creditCardFinder
 }
 
-func NewTransactionService() *TransactionService {
-	return &TransactionService{
-		repo:           *repositories.NewTransactionRepository(),
-		categoryRepo:   *repositories.NewCategoryRepository(),
-		creditCardRepo: *repositories.NewCreditCardRepository(),
-	}
+func NewTransactionService(transactions transactionStore, categories categoryFinder, cards creditCardFinder) *TransactionService {
+	return &TransactionService{transactions: transactions, categories: categories, cards: cards}
 }
 
 func (s *TransactionService) GetTransactions(ctx context.Context, f TransactionFilter) ([]models.Transaction, error) {
-	filter := bson.M{}
 	var fields []FieldError
 	add := func(field, msg string) {
 		fields = append(fields, FieldError{Field: field, Message: msg})
 	}
 
-	if f.UserID != "" {
-		id, err := parseID("user_id", f.UserID)
-		if err != nil {
-			return nil, err
-		}
-		filter["user_id"] = id
-	}
+	q := repositories.TransactionQuery{UserID: f.UserID, Name: strings.TrimSpace(f.Name)}
 	if f.CategoryID != "" {
 		id, err := parseID("category_id", f.CategoryID)
 		if err != nil {
 			return nil, err
 		}
-		filter["category_id"] = id
+		q.CategoryID = &id
 	}
 
 	start, end, err := monthRange(f.Month, time.Now())
 	if err != nil {
 		add("month", "month must be in format YYYY-MM")
 	} else {
-		// Cartão: vale pela fatura (parcela ou lançamento único).
-		// Demais parcelados: vale pelo vencimento da parcela.
-		// Demais sem parcelas: vale pela data do lançamento.
-		month := start.Format("2006-01")
-		filter["$or"] = bson.A{
-			bson.M{"installments": bson.M{"$elemMatch": bson.M{"invoice_month": month}}},
-			bson.M{"installments": bson.M{"$elemMatch": bson.M{"invoice_month": bson.M{"$exists": false}, "due_date": bson.M{"$gte": start, "$lt": end}}}},
-			bson.M{"installments.0": bson.M{"$exists": false}, "invoice_month": month},
-			bson.M{"installments.0": bson.M{"$exists": false}, "invoice_month": bson.M{"$exists": false}, "transaction_date": bson.M{"$gte": start, "$lt": end}},
-		}
+		q.Month = start.Format("2006-01")
+		q.Start = start
+		q.End = end
 	}
 
 	switch f.Type {
 	case "", string(models.ExpenseTransaction):
-		filter["type"] = models.ExpenseTransaction
+		q.Type = string(models.ExpenseTransaction)
 	case string(models.IncomeTransaction):
-		filter["type"] = models.IncomeTransaction
+		q.Type = string(models.IncomeTransaction)
 	case "all":
 	default:
 		add("type", "type must be expense, income or all")
 	}
 
-	if name := strings.TrimSpace(f.Name); name != "" {
-		filter["description"] = bson.M{"$regex": regexp.QuoteMeta(name), "$options": "i"}
-	}
-
 	if len(fields) > 0 {
 		return nil, &ValidationError{Fields: fields}
 	}
-
-	return s.repo.GetTransactions(ctx, filter)
+	return s.transactions.ListTransactions(ctx, q)
 }
 
-func (s *TransactionService) GetTransactionByID(ctx context.Context, userID bson.ObjectID, id string) (models.Transaction, error) {
+func (s *TransactionService) GetTransactionByID(ctx context.Context, userID uuid.UUID, id string) (models.Transaction, error) {
 	oid, err := parseID("id", id)
 	if err != nil {
 		return models.Transaction{}, err
 	}
 
-	transaction, err := s.repo.FindTransactionByID(ctx, oid, userID)
-	if errors.Is(err, mongo.ErrNoDocuments) {
-		return models.Transaction{}, ErrTransactionNotFound
-	}
-	return transaction, err
+	transaction, err := s.transactions.FindTransactionByID(ctx, oid, userID)
+	return transaction, mapTransactionNotFound(err)
 }
 
-func (s *TransactionService) CreateTransaction(ctx context.Context, transaction models.Transaction) (*models.Transaction, error) {
-	transaction.ID = bson.ObjectID{}
-	transaction.CreatedAt = time.Now().UTC()
-	transaction.UpdatedAt = nil
+func (s *TransactionService) CreateTransaction(ctx context.Context, userID uuid.UUID, in models.TransactionInput) (models.Transaction, error) {
+	t := newTransaction(userID, in)
+	t.ID = uuid.New()
+	t.CreatedAt = time.Now().UTC()
 
-	if err := s.validateTransaction(ctx, transaction); err != nil {
-		return nil, err
+	if err := s.prepare(ctx, &t, nil); err != nil {
+		return models.Transaction{}, err
 	}
-	invoice, err := s.applyCreditCard(ctx, &transaction)
-	if err != nil {
-		return nil, err
+	if err := s.transactions.CreateTransaction(ctx, t); err != nil {
+		return models.Transaction{}, err
 	}
-	transaction.Installments = buildSchedule(transaction, invoice, nil)
-	transaction.InstallmentCount = normalizeInstallmentCount(transaction.InstallmentCount)
-
-	res, err := s.repo.CreateTransaction(ctx, transaction)
-	if err != nil {
-		return nil, err
-	}
-	slog.Info("Transaction created", "id", res.InsertedID)
-
-	transaction.ID = res.InsertedID.(bson.ObjectID)
-	return &transaction, nil
+	return t, nil
 }
 
 // UpdateTransaction substitui o lançamento inteiro (PUT). Datas de pagamento
 // das parcelas são preservadas quando a quantidade de parcelas não muda.
-func (s *TransactionService) UpdateTransaction(ctx context.Context, userID bson.ObjectID, id string, input models.Transaction) (*models.Transaction, error) {
+func (s *TransactionService) UpdateTransaction(ctx context.Context, userID uuid.UUID, id string, in models.TransactionInput) (models.Transaction, error) {
 	oid, err := parseID("id", id)
 	if err != nil {
-		return nil, err
+		return models.Transaction{}, err
 	}
 
-	existing, err := s.repo.FindTransactionByID(ctx, oid, userID)
-	if errors.Is(err, mongo.ErrNoDocuments) {
-		return nil, ErrTransactionNotFound
-	}
+	existing, err := s.transactions.FindTransactionByID(ctx, oid, userID)
 	if err != nil {
-		return nil, err
+		return models.Transaction{}, mapTransactionNotFound(err)
 	}
 
-	input.ID = oid
-	input.UserId = userID
-	input.CreatedAt = existing.CreatedAt
+	t := newTransaction(userID, in)
+	t.ID = oid
+	t.CreatedAt = existing.CreatedAt
 	now := time.Now().UTC()
-	input.UpdatedAt = &now
+	t.UpdatedAt = &now
 
-	if err := s.validateTransaction(ctx, input); err != nil {
-		return nil, err
+	if err := s.prepare(ctx, &t, existing.Installments); err != nil {
+		return models.Transaction{}, err
 	}
-	invoice, err := s.applyCreditCard(ctx, &input)
-	if err != nil {
-		return nil, err
+	if err := s.transactions.ReplaceTransaction(ctx, t); err != nil {
+		return models.Transaction{}, mapTransactionNotFound(err)
 	}
-	input.Installments = buildSchedule(input, invoice, existing.Installments)
-	input.InstallmentCount = normalizeInstallmentCount(input.InstallmentCount)
-
-	res, err := s.repo.ReplaceTransaction(ctx, oid, userID, input)
-	if err != nil {
-		return nil, err
-	}
-	if res.MatchedCount == 0 {
-		return nil, ErrTransactionNotFound
-	}
-
-	return &input, nil
+	return t, nil
 }
 
-func (s *TransactionService) DeleteTransaction(ctx context.Context, userID bson.ObjectID, id string) error {
+func (s *TransactionService) DeleteTransaction(ctx context.Context, userID uuid.UUID, id string) error {
 	oid, err := parseID("id", id)
 	if err != nil {
 		return err
 	}
+	return mapTransactionNotFound(s.transactions.DeleteTransaction(ctx, oid, userID))
+}
 
-	res, err := s.repo.DeleteTransaction(ctx, oid, userID)
+func newTransaction(userID uuid.UUID, in models.TransactionInput) models.Transaction {
+	return models.Transaction{
+		UserID:           userID,
+		CategoryID:       in.CategoryID,
+		CreditCardID:     in.CreditCardID,
+		InvoiceMonth:     in.InvoiceMonth,
+		Type:             in.Type,
+		AmountCents:      in.AmountCents,
+		Description:      strings.TrimSpace(in.Description),
+		Notes:            in.Notes,
+		PaymentMethod:    in.PaymentMethod,
+		TransactionDate:  in.TransactionDate,
+		DueDate:          in.DueDate,
+		Paid:             in.Paid,
+		IsRecurring:      in.IsRecurring,
+		RecurrenceEnd:    in.RecurrenceEnd,
+		InstallmentCount: in.InstallmentCount,
+	}
+}
+
+// prepare valida, define fatura/vencimento e gera as parcelas antes de persistir.
+func (s *TransactionService) prepare(ctx context.Context, t *models.Transaction, previous []models.Installment) error {
+	if err := s.validateTransaction(ctx, *t); err != nil {
+		return err
+	}
+	inv, err := s.applyCreditCard(ctx, t)
 	if err != nil {
 		return err
 	}
-	if res.DeletedCount == 0 {
-		return ErrTransactionNotFound
-	}
+	t.Installments = buildSchedule(*t, inv, previous)
+	t.InstallmentCount = normalizeInstallmentCount(t.InstallmentCount)
 	return nil
 }
 
@@ -245,14 +234,11 @@ func (s *TransactionService) validateTransaction(ctx context.Context, t models.T
 		fields = append(fields, FieldError{Field: field, Message: message})
 	}
 
-	if t.UserId.IsZero() {
-		add("user_id", "user_id is required")
-	}
 	if t.Type != models.IncomeTransaction && t.Type != models.ExpenseTransaction {
 		add("type", "type must be income or expense")
 	}
-	if t.Amount <= 0 {
-		add("amount", "amount must be greater than zero")
+	if t.AmountCents <= 0 {
+		add("amount_cents", "amount_cents must be greater than zero")
 	}
 	if !isValidPaymentMethod(t.PaymentMethod) {
 		add("payment_method", "payment_method is invalid")
@@ -270,12 +256,12 @@ func (s *TransactionService) validateTransaction(ctx context.Context, t models.T
 		add("installment_count", "cash payments cannot have installments")
 	}
 
-	if t.CategoryID.IsZero() {
+	if t.CategoryID == uuid.Nil {
 		add("category_id", "category_id is required")
 	} else {
-		category, err := s.categoryRepo.FindByIDAndUser(ctx, t.CategoryID, t.UserId)
+		category, err := s.categories.FindByIDAndUser(ctx, t.CategoryID, t.UserID)
 		switch {
-		case errors.Is(err, mongo.ErrNoDocuments):
+		case errors.Is(err, repositories.ErrNotFound):
 			add("category_id", "category not found")
 		case err != nil:
 			return err
@@ -285,11 +271,16 @@ func (s *TransactionService) validateTransaction(ctx context.Context, t models.T
 	}
 
 	if t.PaymentMethod == models.CreditCardPayment {
-		if t.CreditCardID.IsZero() {
+		if t.CreditCardID == nil {
 			add("credit_card_id", "credit_card_id is required for credit_card payments")
 		}
-	} else if !t.CreditCardID.IsZero() {
-		add("credit_card_id", "credit_card_id is only allowed with credit_card payment_method")
+	} else {
+		if t.CreditCardID != nil {
+			add("credit_card_id", "credit_card_id is only allowed with credit_card payment_method")
+		}
+		if t.InvoiceMonth != "" {
+			add("invoice_month", "invoice_month is only allowed with credit_card payment_method")
+		}
 	}
 
 	if len(fields) > 0 {
@@ -298,24 +289,22 @@ func (s *TransactionService) validateTransaction(ctx context.Context, t models.T
 	return nil
 }
 
-// cardInvoice é a fatura do lançamento com cartão: cartão e mês de vencimento da 1ª parcela (dia 1, UTC).
+// cardInvoice é a fatura do lançamento com cartão: cartão e mês de vencimento da 1ª parcela.
 type cardInvoice struct {
 	card     models.CreditCard
 	firstDue time.Time
 }
 
-// applyCreditCard define fatura e vencimento do lançamento com cartão, sobrescrevendo o vencimento enviado pelo cliente.
+// applyCreditCard define fatura e vencimento do lançamento com cartão.
 // invoice_month (YYYY-MM) é o mês de vencimento da fatura e pode ser informado para lançamentos retroativos.
-// Sem invoice_month, usa a fatura da data da compra. Sem cartão, limpa a fatura e retorna nil.
+// Sem invoice_month, usa a fatura da data da compra. Sem cartão retorna nil.
 func (s *TransactionService) applyCreditCard(ctx context.Context, t *models.Transaction) (*cardInvoice, error) {
-	requested := t.InvoiceMonth
-	t.InvoiceMonth = ""
 	if t.PaymentMethod != models.CreditCardPayment {
 		return nil, nil
 	}
 
-	card, err := s.creditCardRepo.FindByID(ctx, t.CreditCardID, t.UserId)
-	if errors.Is(err, mongo.ErrNoDocuments) {
+	card, err := s.cards.FindByID(ctx, *t.CreditCardID, t.UserID)
+	if errors.Is(err, repositories.ErrNotFound) {
 		return nil, &ValidationError{Fields: []FieldError{{Field: "credit_card_id", Message: "credit card not found"}}}
 	}
 	if err != nil {
@@ -323,8 +312,8 @@ func (s *TransactionService) applyCreditCard(ctx context.Context, t *models.Tran
 	}
 
 	var firstDue time.Time
-	if requested != "" {
-		firstDue, err = time.Parse("2006-01", requested)
+	if t.InvoiceMonth != "" {
+		firstDue, err = time.Parse("2006-01", t.InvoiceMonth)
 		if err != nil {
 			return nil, &ValidationError{Fields: []FieldError{{Field: "invoice_month", Message: "invoice_month must be in YYYY-MM format"}}}
 		}
@@ -332,24 +321,22 @@ func (s *TransactionService) applyCreditCard(ctx context.Context, t *models.Tran
 		firstDue = invoiceDueMonth(invoiceCloseMonth(t.TransactionDate, card.ClosingDay), card)
 	}
 
-	inv := &cardInvoice{card: card, firstDue: firstDue}
 	t.InvoiceMonth = firstDue.Format("2006-01")
 	t.DueDate = dueDateIn(firstDue, card.DueDay)
-	return inv, nil
+	return &cardInvoice{card: card, firstDue: firstDue}, nil
 }
 
 // buildSchedule gera as parcelas de um lançamento. Sem parcelamento retorna nil.
 // O valor é dividido em centavos; a diferença de arredondamento vai para a última parcela.
-// Com cartão (inv não nulo), cada parcela pertence à fatura do seu mês e vence na data dela.
+// Com cartão (inv não nulo), cada parcela pertence à fatura do seu mês e vence no dia de vencimento do cartão.
 func buildSchedule(t models.Transaction, inv *cardInvoice, previous []models.Installment) []models.Installment {
 	count := t.InstallmentCount
 	if count <= 1 {
 		return nil
 	}
 
-	totalCents := int64(math.Round(t.Amount * 100))
-	baseCents := totalCents / int64(count)
-	remainder := totalCents - baseCents*int64(count)
+	baseCents := t.AmountCents / int64(count)
+	remainder := t.AmountCents - baseCents*int64(count)
 
 	installments := make([]models.Installment, count)
 	for i := range installments {
@@ -359,9 +346,9 @@ func buildSchedule(t models.Transaction, inv *cardInvoice, previous []models.Ins
 		}
 
 		inst := models.Installment{
-			Number:  i + 1,
-			DueDate: addMonthsEndOfMonth(t.DueDate, i),
-			Amount:  float64(cents) / 100,
+			Number:      i + 1,
+			DueDate:     addMonthsEndOfMonth(t.DueDate, i),
+			AmountCents: cents,
 		}
 		if inv != nil {
 			dueMonth := inv.firstDue.AddDate(0, i, 0)
@@ -421,12 +408,19 @@ func isValidPaymentMethod(m models.PaymentMethod) bool {
 	return false
 }
 
-func parseID(field, value string) (bson.ObjectID, error) {
-	id, err := bson.ObjectIDFromHex(value)
+func parseID(field, value string) (uuid.UUID, error) {
+	id, err := uuid.Parse(value)
 	if err != nil {
-		return bson.ObjectID{}, fmt.Errorf("%w: %s", ErrInvalidID, field)
+		return uuid.Nil, fmt.Errorf("%w: %s", ErrInvalidID, field)
 	}
 	return id, nil
+}
+
+func mapTransactionNotFound(err error) error {
+	if errors.Is(err, repositories.ErrNotFound) {
+		return ErrTransactionNotFound
+	}
+	return err
 }
 
 // Função que soma meses respeitando fim de mês

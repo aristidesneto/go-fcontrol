@@ -5,6 +5,7 @@ import (
 	"go-fcontrol-api/src/configs"
 	"go-fcontrol-api/src/repositories"
 	"go-fcontrol-api/src/routers"
+	"go-fcontrol-api/src/services"
 	"log"
 	"log/slog"
 	"net/http"
@@ -17,16 +18,8 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// ensureIndexes cria os índices de usuários e refresh tokens, explícitos e na inicialização.
-func ensureIndexes() error {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	if err := repositories.NewUserRepository().EnsureIndexes(ctx); err != nil {
-		return err
-	}
-	return repositories.NewRefreshTokenRepository().EnsureIndexes(ctx)
-}
+// refreshCleanupInterval define a frequência de remoção de refresh tokens expirados.
+const refreshCleanupInterval = time.Hour
 
 func main() {
 
@@ -35,12 +28,14 @@ func main() {
 	}
 
 	configs.InitLogger()
-	configs.InitMongo()
-	defer configs.DisconnectMongo()
-
-	if err := ensureIndexes(); err != nil {
-		log.Fatalf("Failed to create indexes: %v", err)
+	if err := configs.InitPostgres(); err != nil {
+		log.Fatal(err)
 	}
+	defer configs.ClosePostgres()
+
+	cleanupCtx, stopCleanup := context.WithCancel(context.Background())
+	defer stopCleanup()
+	go services.RunRefreshTokenCleanup(cleanupCtx, repositories.NewRefreshTokenRepository(configs.DB), refreshCleanupInterval)
 
 	routes := gin.Default()
 	config := cors.DefaultConfig()

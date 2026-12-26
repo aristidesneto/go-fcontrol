@@ -1,7 +1,10 @@
 package services
 
 import (
+	"context"
 	"errors"
+	"go-fcontrol-api/src/models"
+	"go-fcontrol-api/src/repositories"
 	"strings"
 	"testing"
 )
@@ -48,5 +51,65 @@ func TestValidateUserInput(t *testing.T) {
 				t.Fatalf("campos com erro = %v, esperado %v", got, tt.wantErr)
 			}
 		})
+	}
+}
+
+type fakeUserStore struct {
+	saved models.User
+	taken bool
+	calls int
+}
+
+func (f *fakeUserStore) CreateUser(_ context.Context, user models.User) error {
+	f.calls++
+	if f.taken {
+		return repositories.ErrEmailTaken
+	}
+	f.saved = user
+	return nil
+}
+
+func TestCreateUserHashesPasswordAndHidesIt(t *testing.T) {
+	store := &fakeUserStore{}
+	svc := NewUserService(store)
+
+	res, err := svc.CreateUser(context.Background(), models.UserInput{
+		Name: " Ana ", Email: " ANA@Example.com ", Password: "senha12345",
+	})
+	if err != nil {
+		t.Fatalf("erro inesperado: %v", err)
+	}
+	if store.saved.PasswordHash == "" || store.saved.PasswordHash == "senha12345" {
+		t.Fatalf("senha não foi transformada em hash")
+	}
+	if store.saved.Email != "ana@example.com" || store.saved.Name != "Ana" {
+		t.Fatalf("entrada não normalizada: %+v", store.saved)
+	}
+	if res.ID != store.saved.ID {
+		t.Fatalf("id da resposta difere do persistido")
+	}
+}
+
+func TestCreateUserDuplicateEmailIsValidationError(t *testing.T) {
+	svc := NewUserService(&fakeUserStore{taken: true})
+
+	_, err := svc.CreateUser(context.Background(), models.UserInput{
+		Name: "Ana", Email: "ana@example.com", Password: "senha12345",
+	})
+	var vErr *ValidationError
+	if !errors.As(err, &vErr) || len(vErr.Fields) != 1 || vErr.Fields[0].Field != "email" {
+		t.Fatalf("esperado ValidationError no campo email, veio %v", err)
+	}
+}
+
+func TestCreateUserInvalidInputDoesNotReachStore(t *testing.T) {
+	store := &fakeUserStore{}
+	_, err := NewUserService(store).CreateUser(context.Background(), models.UserInput{Name: "", Email: "x", Password: "curta"})
+	var vErr *ValidationError
+	if !errors.As(err, &vErr) {
+		t.Fatalf("esperado ValidationError, veio %v", err)
+	}
+	if store.calls != 0 {
+		t.Fatalf("repositório chamado com entrada inválida")
 	}
 }

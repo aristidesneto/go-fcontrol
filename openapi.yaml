@@ -3,7 +3,7 @@ info:
   title: FControl-API
   version: 0.1.0
   description: |
-    API REST do sistema de controle financeiro (backend Go + Gin + MongoDB).
+    API REST do sistema de controle financeiro (backend Go + Gin + PostgreSQL).
 
     Este contrato descreve o comportamento atual do código.
 
@@ -35,6 +35,14 @@ paths:
     post:
       tags: [Auth]
       summary: Login com e-mail e senha
+      description: |
+        Após o login, salvar o `access_token` na variável de ambiente `bearerToken`.
+        Script pós-resposta no Bruno (`Script > Post Response`), que o sync preserva por ser campo do usuário:
+
+        ```javascript
+        let data = res.body
+        bru.setEnvVar("bearerToken", data.data.access_token)
+        ```
       operationId: login
       security: []
       requestBody:
@@ -156,7 +164,7 @@ paths:
         - name: category_id
           in: query
           required: false
-          description: Filtra por categoria (ObjectID)
+          description: Filtra por categoria (UUID)
           schema:
             type: string
         - name: type
@@ -225,9 +233,9 @@ paths:
               avista:
                 summary: Despesa à vista
                 value:
-                  category_id: 6b2d2dc2f26834af187443d1
+                  category_id: 0195f3a2-7c1e-7b00-8000-00000000c001
                   type: expense
-                  amount: 80
+                  amount_cents: 8000
                   description: Mercado
                   notes: ""
                   payment_method: pix
@@ -236,12 +244,12 @@ paths:
               parcelado:
                 summary: Despesa parcelada em 3x
                 value:
-                  category_id: 6b2d2dc2f26834af187443d1
+                  category_id: 0195f3a2-7c1e-7b00-8000-00000000c001
                   type: expense
-                  amount: 100
+                  amount_cents: 10000
                   description: Notebook
                   payment_method: credit_card
-                  credit_card_id: 6b2d2dc2f26834af187443d2
+                  credit_card_id: 0195f3a2-7c1e-7b00-8000-00000000c002
                   transaction_date: "2026-12-24T12:00:00Z"
                   due_date: "2026-12-31T12:00:00Z"
                   installment_count: 3
@@ -295,7 +303,7 @@ paths:
       summary: Atualiza lançamento
       description: |
         Substitui os campos editáveis do lançamento. As parcelas são recalculadas
-        a partir do novo `amount` e `installment_count`. Use `installment_count: 0`
+        a partir do novo `amount_cents` e `installment_count`. Use `installment_count: 0`
         para lançamento à vista.
         Com `credit_card`, `invoice_month` e vencimentos são recalculados pela regra do cartão
         (ver `POST /transaction`). Envie `invoice_month` para manter uma fatura retroativa; omitido, a fatura é recalculada pela data da compra.
@@ -619,29 +627,29 @@ components:
       name: id
       in: path
       required: true
-      description: ObjectID do lançamento (24 caracteres hexadecimais)
+      description: UUID do lançamento
       schema:
         type: string
-        pattern: "^[a-f0-9]{24}$"
-        example: 6b2d2dc2f26834af187443d3
+        format: uuid
+        example: 0195f3a2-7c1e-7b00-8000-00000000d003
     CategoryId:
       name: id
       in: path
       required: true
-      description: ObjectID da categoria (24 caracteres hexadecimais)
+      description: UUID da categoria
       schema:
         type: string
-        pattern: "^[a-f0-9]{24}$"
-        example: 6b2d2dc2f26834af187443d1
+        format: uuid
+        example: 0195f3a2-7c1e-7b00-8000-00000000c001
     CreditCardId:
       name: id
       in: path
       required: true
-      description: ObjectID do cartão (24 caracteres hexadecimais)
+      description: UUID do cartão
       schema:
         type: string
-        pattern: "^[a-f0-9]{24}$"
-        example: 6b2d2dc2f26834af187443d2
+        format: uuid
+        example: 0195f3a2-7c1e-7b00-8000-00000000c002
 
   schemas:
     AuthResponse:
@@ -678,18 +686,18 @@ components:
       enum: [cash, bank_transfer, credit_card, debit_card, pix]
     TransactionInput:
       type: object
-      required: [category_id, type, amount, description, payment_method, transaction_date]
+      required: [category_id, type, amount_cents, description, payment_method, transaction_date]
       properties:
         category_id:
           type: string
-          description: ObjectID de categoria existente, do mesmo usuário e do mesmo tipo do lançamento
+          description: UUID de categoria existente, do mesmo usuário e do mesmo tipo do lançamento
         type:
           $ref: "#/components/schemas/TransactionType"
-        amount:
-          type: number
-          format: double
-          exclusiveMinimum: 0
-          description: Valor total. Maior que zero.
+        amount_cents:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Valor total em centavos. Maior que zero.
         description:
           type: string
         notes:
@@ -698,7 +706,7 @@ components:
           $ref: "#/components/schemas/PaymentMethod"
         credit_card_id:
           type: string
-          description: ObjectID do cartão (`/credit-card`). Obrigatório com `credit_card`, proibido nas demais formas de pagamento.
+          description: UUID do cartão (`/credit-card`). Obrigatório com `credit_card`, proibido nas demais formas de pagamento.
         invoice_month:
           type: string
           pattern: "^[0-9]{4}-(0[1-9]|1[0-2])$"
@@ -742,10 +750,10 @@ components:
         due_date:
           type: string
           format: date-time
-        amount:
-          type: number
-          format: double
-          example: 33.33
+        amount_cents:
+          type: integer
+          format: int64
+          example: 3333
         paid_date:
           type: string
           format: date-time
@@ -762,7 +770,7 @@ components:
           properties:
             id:
               type: string
-              example: 6b2d2dc2f26834af187443d3
+              example: 0195f3a2-7c1e-7b00-8000-00000000d003
             invoice_month:
               type: string
               pattern: "^[0-9]{4}-(0[1-9]|1[0-2])$"
@@ -820,7 +828,7 @@ components:
           properties:
             id:
               type: string
-              example: 6b2d2dc2f26834af187443d2
+              example: 0195f3a2-7c1e-7b00-8000-00000000c002
             created_at:
               type: string
               format: date-time
@@ -855,7 +863,7 @@ components:
           properties:
             id:
               type: string
-              example: 6b2d2dc2f26834af187443d1
+              example: 0195f3a2-7c1e-7b00-8000-00000000c001
     UserInput:
       type: object
       required: [name, email, password]

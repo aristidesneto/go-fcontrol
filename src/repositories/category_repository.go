@@ -2,89 +2,118 @@ package repositories
 
 import (
 	"context"
-	"go-fcontrol-api/src/configs"
+	"errors"
+	"fmt"
 	"go-fcontrol-api/src/models"
-	"log/slog"
+	"strings"
 
-	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.mongodb.org/mongo-driver/v2/mongo"
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+// maxCategoryList limita a quantidade de categorias retornadas por listagem.
+const maxCategoryList = 500
+
+// likeEscaper escapa os curingas do LIKE para que a busca por nome seja literal.
+var likeEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+
 type CategoryRepository struct {
-	collection *mongo.Collection
+	db *pgxpool.Pool
 }
 
-func NewCategoryRepository() *CategoryRepository {
-	return &CategoryRepository{
-		collection: configs.MongoDatabase.Collection("categories"),
+func NewCategoryRepository(db *pgxpool.Pool) *CategoryRepository {
+	return &CategoryRepository{db: db}
+}
+
+// ListCategories lista as categorias do usuário. name busca por trecho sem diferenciar maiúsculas.
+func (r *CategoryRepository) ListCategories(ctx context.Context, userID uuid.UUID, name, categoryType string) ([]models.Category, error) {
+	query := `SELECT id, user_id, name, color, type FROM categories WHERE user_id = $1`
+	args := []any{userID}
+	if name != "" {
+		args = append(args, "%"+likeEscaper.Replace(name)+"%")
+		query += fmt.Sprintf(" AND name ILIKE $%d", len(args))
 	}
-}
+	if categoryType != "" {
+		args = append(args, categoryType)
+		query += fmt.Sprintf(" AND type = $%d", len(args))
+	}
+	args = append(args, maxCategoryList)
+	query += fmt.Sprintf(" ORDER BY name LIMIT $%d", len(args))
 
-func (r *CategoryRepository) GetCategory(ctx context.Context, filter bson.M) ([]models.Category, error) {
-	slog.Debug("Searching categories", "filter", filter)
-	cursor, err := r.collection.Find(ctx, filter)
+	rows, err := r.db.Query(ctx, query, args...)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("list categories: %w", err)
 	}
-	defer cursor.Close(ctx)
+	defer rows.Close()
 
 	categories := make([]models.Category, 0)
-	if err := cursor.All(ctx, &categories); err != nil {
-		return nil, err
+	for rows.Next() {
+		var c models.Category
+		if err := rows.Scan(&c.ID, &c.UserID, &c.Name, &c.Color, &c.Type); err != nil {
+			return nil, fmt.Errorf("scan category: %w", err)
+		}
+		categories = append(categories, c)
 	}
-
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate categories: %w", err)
+	}
 	return categories, nil
 }
 
-// FindByIDAndUser retorna mongo.ErrNoDocuments quando a categoria não existe ou é de outro usuário.
-func (r *CategoryRepository) FindByIDAndUser(ctx context.Context, id, userID bson.ObjectID) (models.Category, error) {
-	var category models.Category
-	err := r.collection.FindOne(ctx, bson.M{"_id": id, "user_id": userID}).Decode(&category)
-	return category, err
+// FindByIDAndUser retorna ErrNotFound quando a categoria não existe ou é de outro usuário.
+func (r *CategoryRepository) FindByIDAndUser(ctx context.Context, id, userID uuid.UUID) (models.Category, error) {
+	var c models.Category
+	err := r.db.QueryRow(ctx,
+		`SELECT id, user_id, name, color, type FROM categories WHERE id = $1 AND user_id = $2`,
+		id, userID,
+	).Scan(&c.ID, &c.UserID, &c.Name, &c.Color, &c.Type)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return models.Category{}, ErrNotFound
+	}
+	if err != nil {
+		return models.Category{}, fmt.Errorf("find category: %w", err)
+	}
+	return c, nil
 }
 
-func (r *CategoryRepository) CreateCategory(ctx context.Context, category models.Category) (*mongo.InsertOneResult, error) {
-	slog.Debug("Creating category", "category", category)
-	res, err := r.collection.InsertOne(ctx, category)
+func (r *CategoryRepository) InsertCategory(ctx context.Context, c models.Category) error {
+	_, err := r.db.Exec(ctx,
+		`INSERT INTO categories (id, user_id, name, color, type) VALUES ($1, $2, $3, $4, $5)`,
+		c.ID, c.UserID, c.Name, c.Color, c.Type,
+	)
 	if err != nil {
-		slog.Debug("Error to create category", "error", err)
-		return nil, err
+		return fmt.Errorf("insert category: %w", err)
 	}
-
-	return res, nil
+	return nil
 }
 
-func (r *CategoryRepository) DeleteCategory(ctx context.Context, id, userID bson.ObjectID) (*mongo.DeleteResult, error) {
-	filter := bson.M{"_id": id, "user_id": userID}
-
-	slog.Debug("Deleting category by id", "filter", filter)
-	res, err := r.collection.DeleteOne(ctx, filter)
-	if err != nil {
-		slog.Debug("Error to delete category", "error", err)
-		return nil, err
+// UpdateCategory altera nome, cor e tipo. Retorna ErrNotFound quando não há linha do usuário.
+func (r *CategoryRepository) UpdateCategory(ctx context.Context, id, userID uuid.UUID, c models.Category) (models.Category, error) {
+	var updated models.Category
+	err := r.db.QueryRow(ctx,
+		`UPDATE categories SET name = $3, color = $4, type = $5
+		 WHERE id = $1 AND user_id = $2
+		 RETURNING id, user_id, name, color, type`,
+		id, userID, c.Name, c.Color, c.Type,
+	).Scan(&updated.ID, &updated.UserID, &updated.Name, &updated.Color, &updated.Type)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return models.Category{}, ErrNotFound
 	}
-
-	return res, nil
+	if err != nil {
+		return models.Category{}, fmt.Errorf("update category: %w", err)
+	}
+	return updated, nil
 }
 
-func (r *CategoryRepository) UpdateCategory(ctx context.Context, id, userID bson.ObjectID, category models.Category) (*mongo.UpdateResult, error) {
-	filter := bson.M{"_id": id, "user_id": userID}
-
-	update := bson.M{
-		"$set": bson.M{
-			"name":  category.Name,
-			"type":  category.Type,
-			"color": category.Color,
-		},
-	}
-
-	slog.Debug("Updating category", "filter", filter, "update", update)
-	res, err := r.collection.UpdateOne(ctx, filter, update)
+// DeleteCategory remove a categoria do usuário. Retorna ErrNotFound quando não há linha removida.
+func (r *CategoryRepository) DeleteCategory(ctx context.Context, id, userID uuid.UUID) error {
+	tag, err := r.db.Exec(ctx, `DELETE FROM categories WHERE id = $1 AND user_id = $2`, id, userID)
 	if err != nil {
-		slog.Debug("Error to update category", "error", err)
-		return nil, err
+		return fmt.Errorf("delete category: %w", err)
 	}
-	slog.Debug("Category updated", "result", res)
-
-	return res, nil
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
 }

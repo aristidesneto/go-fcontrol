@@ -7,11 +7,11 @@ import (
 
 	"go-fcontrol-api/src/models"
 
-	"go.mongodb.org/mongo-driver/v2/bson"
+	"github.com/google/uuid"
 )
 
 func TestValidateCreditCardInput(t *testing.T) {
-	userID := bson.NewObjectID()
+	userID := uuid.New()
 	negative := int64(-1)
 	zero := int64(0)
 
