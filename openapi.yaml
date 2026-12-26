@@ -354,6 +354,19 @@ paths:
       summary: Lista todas as categorias
       description: Sem paginação. Retorna todas as categorias cadastradas.
       operationId: listCategories
+      parameters:
+        - name: name
+          in: query
+          required: false
+          description: Busca parcial no nome da categoria
+          schema:
+            type: string
+        - name: type
+          in: query
+          required: false
+          description: Filtra pelo tipo da categoria
+          schema:
+            $ref: "#/components/schemas/TransactionType"
       responses:
         "200":
           description: Lista de categorias
@@ -389,7 +402,7 @@ paths:
               color: "#22c55e"
               type: expense
       responses:
-        "200":
+        "201":
           description: Categoria criada
           content:
             application/json:
@@ -402,6 +415,8 @@ paths:
                     $ref: "#/components/schemas/Category"
         "400":
           $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
         "500":
           $ref: "#/components/responses/InternalError"
 

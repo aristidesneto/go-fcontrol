@@ -71,7 +71,7 @@ func (cc *CategoryController) CreateCategory(c *gin.Context) {
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{
+	c.JSON(http.StatusCreated, gin.H{
 		"message": "ok",
 		"data":    res,
 	})
