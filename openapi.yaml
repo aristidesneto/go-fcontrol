@@ -597,6 +597,55 @@ paths:
         "500":
           $ref: "#/components/responses/InternalError"
 
+  /dashboard/summary:
+    get:
+      tags: [Dashboard]
+      summary: Resumo do dashboard
+      description: |
+        Resumo financeiro de um mês de referência: totais, vencimentos próximos, série dos últimos 12 meses, despesas por categoria e lançamentos recentes.
+
+        Todos os valores são em centavos (`*_cents`).
+
+        Regras de competência, iguais às de `GET /transaction`:
+        - Cartão (`credit_card`) entra no mês do vencimento da fatura (`invoice_month`).
+        - Cada parcela entra no mês dela. Lançamento sem parcelas entra pelo `transaction_date`.
+
+        `due_soon` soma apenas despesas sem `paid_date` com vencimento entre hoje e hoje + `due_days`, inclusive. "Hoje" é a data do servidor no fuso `America/Sao_Paulo`.
+
+        Divergência conhecida: `totals`, `monthly` e `expenses_by_category` somam apenas o valor da parcela no mês. `recent_transactions` traz o valor total do lançamento, como `GET /transaction`.
+      operationId: getDashboardSummary
+      parameters:
+        - name: month
+          in: query
+          required: false
+          description: Mês de referência no formato `YYYY-MM`. Padrão é o mês atual no fuso `America/Sao_Paulo`.
+          schema:
+            type: string
+            pattern: "^[0-9]{4}-(0[1-9]|1[0-2])$"
+            example: "2026-12"
+        - name: due_days
+          in: query
+          required: false
+          description: Janela, em dias, para "À vencer". Inteiro entre 0 e 365. Padrão `7`.
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 365
+            default: 7
+      responses:
+        "200":
+          description: Resumo do dashboard
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DashboardSummaryResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
   /user:
     post:
       tags: [User]
@@ -885,6 +934,135 @@ components:
             id:
               type: string
               example: 0195f3a2-7c1e-7b00-8000-00000000c001
+    DashboardSummaryResponse:
+      type: object
+      properties:
+        message:
+          type: string
+          example: ok
+        data:
+          $ref: "#/components/schemas/DashboardSummary"
+    DashboardSummary:
+      type: object
+      required: [month, totals, due_soon, monthly, expenses_by_category, recent_transactions]
+      properties:
+        month:
+          type: string
+          pattern: "^[0-9]{4}-(0[1-9]|1[0-2])$"
+          example: "2026-12"
+          description: Mês de referência
+        totals:
+          $ref: "#/components/schemas/DashboardTotals"
+        due_soon:
+          $ref: "#/components/schemas/DashboardDueSoon"
+        monthly:
+          type: array
+          description: 12 meses terminando no mês de referência, do mais antigo para o mais recente. Meses sem movimento vêm com `0`.
+          items:
+            $ref: "#/components/schemas/DashboardMonth"
+        expenses_by_category:
+          type: array
+          description: Despesas do mês por categoria, da maior para a menor. Vazio quando não há despesas.
+          items:
+            $ref: "#/components/schemas/DashboardCategoryExpense"
+        recent_transactions:
+          type: array
+          description: Até 5 lançamentos de receita ou despesa do mês, do mais recente para o mais antigo.
+          items:
+            $ref: "#/components/schemas/DashboardRecentTransaction"
+    DashboardTotals:
+      type: object
+      required: [income_cents, expense_cents, balance_cents]
+      properties:
+        income_cents:
+          type: integer
+          format: int64
+          example: 1234567
+        expense_cents:
+          type: integer
+          format: int64
+          example: 945402
+        balance_cents:
+          type: integer
+          format: int64
+          description: Receitas menos despesas do mês. Pode ser negativo.
+          example: 289165
+    DashboardDueSoon:
+      type: object
+      required: [days, count, amount_cents]
+      properties:
+        days:
+          type: integer
+          description: Janela usada, em dias (ecoa `due_days`)
+          example: 7
+        count:
+          type: integer
+          description: Quantidade de despesas não pagas na janela
+          example: 2
+        amount_cents:
+          type: integer
+          format: int64
+          example: 12433
+    DashboardMonth:
+      type: object
+      required: [month, income_cents, expense_cents]
+      properties:
+        month:
+          type: string
+          pattern: "^[0-9]{4}-(0[1-9]|1[0-2])$"
+          example: "2026-01"
+        income_cents:
+          type: integer
+          format: int64
+          example: 450000
+        expense_cents:
+          type: integer
+          format: int64
+          example: 320000
+    DashboardCategoryExpense:
+      type: object
+      required: [category_id, name, color, amount_cents]
+      properties:
+        category_id:
+          type: string
+          format: uuid
+          example: 0195f3a2-7c1e-7b00-8000-00000000c001
+        name:
+          type: string
+          example: Alimentação
+        color:
+          type: string
+          description: Cor da própria categoria (hex)
+          example: "#22c55e"
+        amount_cents:
+          type: integer
+          format: int64
+          example: 50000
+    DashboardRecentTransaction:
+      type: object
+      required: [id, transaction_date, description, category_name, type, amount_cents]
+      properties:
+        id:
+          type: string
+          format: uuid
+          example: 0195f3a2-7c1e-7b00-8000-00000000d003
+        transaction_date:
+          type: string
+          format: date-time
+          example: "2026-12-20T12:00:00Z"
+        description:
+          type: string
+          example: Mercado
+        category_name:
+          type: string
+          example: Alimentação
+        type:
+          $ref: "#/components/schemas/TransactionType"
+        amount_cents:
+          type: integer
+          format: int64
+          description: Valor total do lançamento
+          example: 12345
     UserInput:
       type: object
       required: [name, email, password]
