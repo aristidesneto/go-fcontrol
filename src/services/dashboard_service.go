@@ -15,6 +15,7 @@ const (
 	maxDueDays              = 365
 	dashboardMonths         = 12
 	recentTransactionsLimit = 5
+	dueItemsLimit           = 5
 )
 
 type DashboardFilter struct {
@@ -27,6 +28,7 @@ type DashboardFilter struct {
 type dashboardStore interface {
 	MonthlySums(ctx context.Context, userID uuid.UUID, from, to string) ([]repositories.MonthlySum, error)
 	DueSoon(ctx context.Context, userID uuid.UUID, from, to time.Time) (models.DashboardDueSoon, error)
+	DueSoonItems(ctx context.Context, userID uuid.UUID, from, to time.Time, limit int) ([]models.DashboardDueItem, error)
 	ExpensesByCategory(ctx context.Context, userID uuid.UUID, month string) ([]models.DashboardCategoryExpense, error)
 	RecentTransactions(ctx context.Context, userID uuid.UUID, month string, limit int) ([]models.DashboardRecentTransaction, error)
 }
@@ -101,6 +103,10 @@ func (s *DashboardService) GetSummary(ctx context.Context, f DashboardFilter) (m
 		return models.DashboardSummary{}, err
 	}
 	dueSoon.Days = days
+	dueSoon.Items, err = s.store.DueSoonItems(ctx, f.UserID, dueFrom, dueTo, dueItemsLimit)
+	if err != nil {
+		return models.DashboardSummary{}, err
+	}
 
 	expenses, err := s.store.ExpensesByCategory(ctx, f.UserID, month)
 	if err != nil {

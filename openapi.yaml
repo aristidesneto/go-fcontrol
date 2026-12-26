@@ -610,7 +610,7 @@ paths:
         - Cartão (`credit_card`) entra no mês do vencimento da fatura (`invoice_month`).
         - Cada parcela entra no mês dela. Lançamento sem parcelas entra pelo `transaction_date`.
 
-        `due_soon` soma apenas despesas sem `paid_date` com vencimento entre hoje e hoje + `due_days`, inclusive. "Hoje" é a data do servidor no fuso `America/Sao_Paulo`.
+        `due_soon` soma apenas despesas sem `paid_date` com vencimento entre hoje e hoje + `due_days`, inclusive. "Hoje" é a data do servidor no fuso `America/Sao_Paulo`. `due_soon.items` lista até 5 dessas despesas, do vencimento mais próximo para o mais distante; parcelas aparecem uma a uma, todas com o `id` do lançamento.
 
         Divergência conhecida: `totals`, `monthly` e `expenses_by_category` somam apenas o valor da parcela no mês. `recent_transactions` traz o valor total do lançamento, como `GET /transaction`.
       operationId: getDashboardSummary
@@ -1003,6 +1003,32 @@ components:
           type: integer
           format: int64
           example: 12433
+        items:
+          type: array
+          description: Até 5 despesas a vencer na janela, do vencimento mais próximo para o mais distante. Vazio quando não há.
+          items:
+            $ref: "#/components/schemas/DashboardDueItem"
+    DashboardDueItem:
+      type: object
+      required: [id, description, due_date, amount_cents]
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: ID do lançamento. Em parcelado, todas as parcelas da lista compartilham o mesmo `id`.
+          example: 0195f3a2-7c1e-7b00-8000-00000000d003
+        description:
+          type: string
+          example: Mercado
+        due_date:
+          type: string
+          format: date-time
+          example: "2026-12-28T12:00:00Z"
+        amount_cents:
+          type: integer
+          format: int64
+          description: Valor da parcela, ou do lançamento quando não parcelado
+          example: 12345
     DashboardMonth:
       type: object
       required: [month, income_cents, expense_cents]

@@ -166,7 +166,7 @@ Todas as respostas são JSON. Sucesso: `{ "message": "...", "data": ... }`. Erro
 
 ### Resumo do dashboard
 
-`GET /dashboard/summary` devolve tudo que a tela inicial precisa em uma chamada: `totals` (receita, despesa e saldo do mês), `due_soon` (despesas não pagas com vencimento na janela), `monthly` (12 meses até o mês de referência), `expenses_by_category` (com a cor da própria categoria) e `recent_transactions` (até 5 lançamentos).
+`GET /dashboard/summary` devolve tudo que a tela inicial precisa em uma chamada: `totals` (receita, despesa e saldo do mês), `due_soon` (despesas não pagas com vencimento na janela, com até 5 `items` em ordem de vencimento), `monthly` (12 meses até o mês de referência), `expenses_by_category` (com a cor da própria categoria) e `recent_transactions` (até 5 lançamentos).
 
 | Parâmetro | Valores | Padrão |
 | --- | --- | --- |

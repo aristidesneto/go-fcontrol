@@ -23,10 +23,20 @@ type DashboardTotals struct {
 }
 
 // DashboardDueSoon soma despesas não pagas com vencimento entre hoje e hoje+Days (fuso America/Sao_Paulo).
+// Items traz as próximas (até 5), do vencimento mais próximo para o mais distante.
 type DashboardDueSoon struct {
-	Days        int   `json:"days"`
-	Count       int   `json:"count"`
-	AmountCents int64 `json:"amount_cents"`
+	Days        int                `json:"days"`
+	Count       int                `json:"count"`
+	AmountCents int64              `json:"amount_cents"`
+	Items       []DashboardDueItem `json:"items"`
+}
+
+// DashboardDueItem é uma despesa a vencer. Em parcelado, id é o do lançamento e cada parcela aparece como item.
+type DashboardDueItem struct {
+	ID          uuid.UUID `json:"id"`
+	Description string    `json:"description"`
+	DueDate     time.Time `json:"due_date"`
+	AmountCents int64     `json:"amount_cents"`
 }
 
 type DashboardMonth struct {

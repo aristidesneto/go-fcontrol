@@ -14,6 +14,7 @@ import (
 type fakeDashboardStore struct {
 	sums    []repositories.MonthlySum
 	dueSoon models.DashboardDueSoon
+	items   []models.DashboardDueItem
 	dueFrom time.Time
 	dueTo   time.Time
 }
@@ -25,6 +26,13 @@ func (f *fakeDashboardStore) MonthlySums(_ context.Context, _ uuid.UUID, _, _ st
 func (f *fakeDashboardStore) DueSoon(_ context.Context, _ uuid.UUID, from, to time.Time) (models.DashboardDueSoon, error) {
 	f.dueFrom, f.dueTo = from, to
 	return f.dueSoon, nil
+}
+
+func (f *fakeDashboardStore) DueSoonItems(_ context.Context, _ uuid.UUID, _, _ time.Time, limit int) ([]models.DashboardDueItem, error) {
+	if len(f.items) > limit {
+		return f.items[:limit], nil
+	}
+	return f.items, nil
 }
 
 func (f *fakeDashboardStore) ExpensesByCategory(context.Context, uuid.UUID, string) ([]models.DashboardCategoryExpense, error) {
@@ -81,6 +89,11 @@ func TestDashboardServiceSummary(t *testing.T) {
 			{Month: "2025-06", Type: models.IncomeTransaction, AmountCents: 999},
 		},
 		dueSoon: models.DashboardDueSoon{Count: 2, AmountCents: 12433},
+		items: []models.DashboardDueItem{
+			{ID: uuid.Nil, Description: "Mercado", AmountCents: 12345},
+			{ID: uuid.Nil, Description: "Internet", AmountCents: 88},
+			{ID: uuid.Nil, Description: "Água", AmountCents: 1},
+		},
 	}
 	s := newTestDashboardService(store, now)
 
@@ -108,12 +121,32 @@ func TestDashboardServiceSummary(t *testing.T) {
 	if got.DueSoon.Days != 7 || got.DueSoon.Count != 2 || got.DueSoon.AmountCents != 12433 {
 		t.Fatalf("DueSoon = %+v", got.DueSoon)
 	}
+	if len(got.DueSoon.Items) != 3 || got.DueSoon.Items[0].Description != "Mercado" {
+		t.Fatalf("DueSoon.Items = %+v, esperado os itens do store na ordem recebida", got.DueSoon.Items)
+	}
 	// Janela [hoje, hoje+7] em America/Sao_Paulo: hoje é 2026-12-26, o limite superior é exclusivo.
 	if want := time.Date(2026, 12, 26, 0, 0, 0, 0, financeLocation); !store.dueFrom.Equal(want) {
 		t.Fatalf("dueFrom = %v, esperado %v", store.dueFrom, want)
 	}
 	if want := time.Date(2027, 1, 3, 0, 0, 0, 0, financeLocation); !store.dueTo.Equal(want) {
 		t.Fatalf("dueTo = %v, esperado %v", store.dueTo, want)
+	}
+}
+
+func TestDashboardServiceDueItemsLimit(t *testing.T) {
+	now := time.Date(2026, 12, 27, 1, 0, 0, 0, time.UTC)
+	store := &fakeDashboardStore{}
+	for i := range 8 {
+		store.items = append(store.items, models.DashboardDueItem{Description: "x", AmountCents: int64(i + 1)})
+	}
+	s := newTestDashboardService(store, now)
+
+	got, err := s.GetSummary(context.Background(), DashboardFilter{UserID: uuid.New()})
+	if err != nil {
+		t.Fatalf("GetSummary: %v", err)
+	}
+	if len(got.DueSoon.Items) != dueItemsLimit {
+		t.Fatalf("len(Items) = %d, esperado limite de %d", len(got.DueSoon.Items), dueItemsLimit)
 	}
 }
 

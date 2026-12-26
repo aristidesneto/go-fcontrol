@@ -2,6 +2,7 @@ package repositories
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -115,6 +116,28 @@ func TestDashboardRepositoryQueries(t *testing.T) {
 		// Só o mercado: a luz está paga e a 1ª parcela vence em 10/12, antes da janela.
 		if due.Count != 1 || due.AmountCents != 12345 {
 			t.Fatalf("DueSoon = %+v, esperado count=1 amount=12345", due)
+		}
+	})
+
+	t.Run("itens a vencer ordenados e limitados", func(t *testing.T) {
+		// Janela própria em 2027-03, fora dos fixtures das outras consultas. Inseridos fora de ordem.
+		for day := 6; day >= 1; day-- {
+			insertTx(uuid.New(), owner.ID, catExpense, "expense", fmt.Sprintf("Venc %d", day), int64(100+day), utc(2027, 3, day, 12), nil, 0)
+		}
+		items, err := repo.DueSoonItems(ctx, owner.ID, utc(2027, 3, 1, 0), utc(2027, 3, 31, 0), 5)
+		if err != nil {
+			t.Fatalf("DueSoonItems: %v", err)
+		}
+		if len(items) != 5 {
+			t.Fatalf("len(items) = %d, esperado 5 (limite)", len(items))
+		}
+		for i, it := range items {
+			if want := fmt.Sprintf("Venc %d", i+1); it.Description != want {
+				t.Fatalf("items[%d] = %q, esperado %q (ordem por vencimento)", i, it.Description, want)
+			}
+		}
+		if items[0].AmountCents != 101 {
+			t.Fatalf("items[0].AmountCents = %d, esperado 101", items[0].AmountCents)
 		}
 	})
 

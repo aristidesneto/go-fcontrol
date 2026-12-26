@@ -41,6 +41,14 @@ SELECT COUNT(*), COALESCE(SUM(amount_cents), 0)::bigint
 FROM parts
 WHERE type = 'expense' AND paid_date IS NULL AND due_date >= $2 AND due_date < $3`
 
+const dashboardDueItemsSQL = dashboardPartsCTE + `
+SELECT p.transaction_id, t.description, p.due_date, p.amount_cents
+FROM parts p
+JOIN transactions t ON t.id = p.transaction_id
+WHERE p.type = 'expense' AND p.paid_date IS NULL AND p.due_date >= $2 AND p.due_date < $3
+ORDER BY p.due_date, p.transaction_id
+LIMIT $4`
+
 const dashboardExpensesByCategorySQL = dashboardPartsCTE + `
 SELECT p.category_id, c.name, c.color, SUM(p.amount_cents)::bigint
 FROM parts p
@@ -105,6 +113,28 @@ func (r *DashboardRepository) DueSoon(ctx context.Context, userID uuid.UUID, fro
 	}
 	due.Count = int(count)
 	return due, nil
+}
+
+// DueSoonItems lista até limit despesas não pagas com vencimento em [from, to), do mais próximo para o mais distante.
+func (r *DashboardRepository) DueSoonItems(ctx context.Context, userID uuid.UUID, from, to time.Time, limit int) ([]models.DashboardDueItem, error) {
+	rows, err := r.db.Query(ctx, dashboardDueItemsSQL, userID, from, to, limit)
+	if err != nil {
+		return nil, fmt.Errorf("due items: %w", err)
+	}
+	defer rows.Close()
+
+	items := make([]models.DashboardDueItem, 0, limit)
+	for rows.Next() {
+		var it models.DashboardDueItem
+		if err := rows.Scan(&it.ID, &it.Description, &it.DueDate, &it.AmountCents); err != nil {
+			return nil, fmt.Errorf("scan due item: %w", err)
+		}
+		items = append(items, it)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("due items: %w", err)
+	}
+	return items, nil
 }
 
 // ExpensesByCategory devolve as despesas do mês agrupadas por categoria, da maior para a menor.
