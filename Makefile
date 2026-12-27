@@ -17,16 +17,19 @@ build:
 	@echo "${GREEN}Construindo a imagem...${NC}"
 	go build -o fcontrol .
 
-# Constrói a imagem de produção com a tag do commit atual e 'latest'.
+# Constrói as imagens de produção (API e migrations) com a tag do commit atual e 'latest'.
 image-build:
-	@echo "${GREEN}Construindo a imagem $(IMAGE):$(IMAGE_TAG)...${NC}"
+	@echo "${GREEN}Construindo as imagens $(IMAGE):$(IMAGE_TAG) e $(IMAGE)-migrate:$(IMAGE_TAG)...${NC}"
 	docker build -f Dockerfile.production -t $(IMAGE):$(IMAGE_TAG) -t $(IMAGE):latest .
+	docker build -f Dockerfile.migrate -t $(IMAGE)-migrate:$(IMAGE_TAG) -t $(IMAGE)-migrate:latest .
 
-# Publica a imagem no GHCR (requer image-build e login).
+# Publica as imagens no GHCR (requer image-build e login).
 image-push: image-build
 	@echo "${GREEN}Publicando $(IMAGE):$(IMAGE_TAG)...${NC}"
 	docker push $(IMAGE):$(IMAGE_TAG)
 	docker push $(IMAGE):latest
+	docker push $(IMAGE)-migrate:$(IMAGE_TAG)
+	docker push $(IMAGE)-migrate:latest
 
 up:
 	@echo "${GREEN}Iniciando os containers...${NC}"

@@ -14,6 +14,17 @@ services:
     networks:
       - fcontrol
 
+  migrate:
+    image: ghcr.io/aristidesneto/go-fcontrol-migrate:${IMAGE_TAG:-latest}
+    profiles: ["tools"]
+    environment:
+      GOOSE_DBSTRING: postgres://${POSTGRES_USER:?defina POSTGRES_USER no .env}:${POSTGRES_PASSWORD:?defina POSTGRES_PASSWORD no .env}@postgres:5432/${POSTGRES_DB:?defina POSTGRES_DB no .env}?sslmode=disable
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - fcontrol
+
   postgres:
     image: postgres:17
     environment:
