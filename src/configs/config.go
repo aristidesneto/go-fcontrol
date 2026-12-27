@@ -2,6 +2,7 @@ package configs
 
 import (
 	"errors"
+	"io/fs"
 	"log"
 	"os"
 
@@ -26,8 +27,8 @@ var EnvConfig *Config
 
 func LoadConfig() error {
 	log.Printf("Carregando configurações...")
-	err := godotenv.Load()
-	if err != nil {
+	// Ausência do .env é válida (ex.: container com --env-file); validação abaixo cobre variáveis faltantes.
+	if err := godotenv.Load(); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		log.Fatal("Error loading .env file")
 	}
 

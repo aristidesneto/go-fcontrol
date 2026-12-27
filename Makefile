@@ -3,7 +3,11 @@
 GREEN=\033[0;32m
 NC=\033[0m # No Color
 
-.PHONY: up migrate-up migrate-down migrate-status migrate-create
+.PHONY: up migrate-up migrate-down migrate-status migrate-create image-build image-push
+
+# Registry do GitHub (GHCR). Login: echo $GITHUB_TOKEN | docker login ghcr.io -u <usuario> --password-stdin
+IMAGE ?= ghcr.io/aristidesneto/go-fcontrol
+IMAGE_TAG ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo latest)
 
 DATABASE_URL ?= postgres://fcontrol:fcontrol@localhost:5432/fcontrol?sslmode=disable
 GOOSE=go tool goose -dir migrations postgres "$(DATABASE_URL)"
@@ -12,6 +16,17 @@ SEED=go tool goose -dir seeds -no-versioning postgres "$(DATABASE_URL)"
 build:
 	@echo "${GREEN}Construindo a imagem...${NC}"
 	go build -o fcontrol .
+
+# Constrói a imagem de produção com a tag do commit atual e 'latest'.
+image-build:
+	@echo "${GREEN}Construindo a imagem $(IMAGE):$(IMAGE_TAG)...${NC}"
+	docker build -f Dockerfile.production -t $(IMAGE):$(IMAGE_TAG) -t $(IMAGE):latest .
+
+# Publica a imagem no GHCR (requer image-build e login).
+image-push: image-build
+	@echo "${GREEN}Publicando $(IMAGE):$(IMAGE_TAG)...${NC}"
+	docker push $(IMAGE):$(IMAGE_TAG)
+	docker push $(IMAGE):latest
 
 up:
 	@echo "${GREEN}Iniciando os containers...${NC}"
