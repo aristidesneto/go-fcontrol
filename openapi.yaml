@@ -178,9 +178,8 @@ paths:
           required: false
           description: |
             Mês no formato `YYYY-MM`. Padrão é o mês atual.
-            Lançamento com cartão (`credit_card`) entra no mês do vencimento da fatura (`invoice_month`). Cada parcela entra na fatura dela.
-            Demais lançamentos parcelados entram no mês que contém o vencimento de alguma parcela.
-            Demais lançamentos sem parcelas entram pelo `transaction_date`.
+            Lançamentos com cartão (`credit_card`) entram pelo `invoice_month` de cada parcela.
+            Os demais entram pelo mês do vencimento de alguma parcela, inclusive pagamento único (parcela 1).
             A resposta sempre traz todas as parcelas do lançamento.
           schema:
             type: string
@@ -210,9 +209,9 @@ paths:
       tags: [Transaction]
       summary: Cria lançamento
       description: |
-        Cria uma receita ou despesa. Se `installment_count` for maior que 1, o servidor
-        gera o array `installments` com os valores em centavos (diferença de arredondamento
-        na última parcela) e vencimentos mensais a partir de `due_date`.
+        Cria uma receita ou despesa e sempre persiste ao menos uma parcela. `installment_count` omitido, 0 ou 1
+        gera a parcela 1; valores maiores que 1 geram esse número de parcelas, com valores em centavos (diferença
+        de arredondamento na última) e vencimentos mensais a partir de `due_date`.
         Dinheiro (`cash`) não aceita parcelas.
         Com `payment_method: credit_card`, `credit_card_id` é obrigatório e deve ser um cartão do mesmo usuário.
         Nesse caso o servidor calcula `due_date` pelo `due_day` do cartão no mês da fatura e ignora o `due_date` enviado.
@@ -279,6 +278,52 @@ paths:
         "500":
           $ref: "#/components/responses/InternalError"
 
+  /transaction/{id}/installments/{number}:
+    parameters:
+      - $ref: "#/components/parameters/TransactionId"
+      - name: number
+        in: path
+        required: true
+        schema:
+          type: integer
+          minimum: 1
+    patch:
+      tags: [Transaction]
+      summary: Marca ou desmarca o pagamento de uma parcela
+      description: |
+        Define `paid_date` da parcela `number`; `paid_date` nulo desfaz o pagamento.
+        Sem cartão, vale só para esta parcela.
+        Com cartão, vale para a fatura: todas as parcelas do usuário no mesmo cartão e `invoice_month`,
+        em qualquer lançamento, são marcadas ou desmarcadas juntas.
+        Lançamentos à vista também têm a parcela 1; por isso, atualizar o pagamento da parcela `number: 1` é válido.
+        Retorna `404` somente quando o lançamento ou o número da parcela não existe.
+        Responde com o lançamento atualizado.
+      operationId: setInstallmentPaid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/InstallmentPaymentInput"
+      responses:
+        "200":
+          description: Pagamento atualizado
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message:
+                    type: string
+                  data:
+                    $ref: "#/components/schemas/Transaction"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
   /transaction/{id}:
     parameters:
       - $ref: "#/components/parameters/TransactionId"
@@ -309,12 +354,13 @@ paths:
       summary: Atualiza lançamento
       description: |
         Substitui os campos editáveis do lançamento. As parcelas são recalculadas
-        a partir do novo `amount_cents` e `installment_count`. Use `installment_count: 0`
-        para lançamento à vista.
+        a partir do novo `amount_cents` e `installment_count`. Use `installment_count: 1`
+        para pagamento único; o valor legado `0` também é aceito e normalizado para `1`.
         Com `credit_card`, `invoice_month` e vencimentos são recalculados pela regra do cartão
         (ver `POST /transaction`).
         Envie `invoice_month` para manter uma fatura retroativa; omitido, a fatura é recalculada pela data da compra.
         `is_recurring` não pode ser alterado em um lançamento existente (`422`). A edição altera só esta linha: não regenera a série.
+        O `paid_date` de cada parcela é preservado pelo número da parcela, mesmo quando a quantidade de parcelas muda.
       operationId: updateTransaction
       requestBody:
         required: true
@@ -816,24 +862,23 @@ components:
           type: string
           format: date-time
           description: |
-            Data de vencimento; é a data da 1ª parcela quando parcelado. Obrigatória exceto com `credit_card`,
-            onde é calculada pelo servidor a partir do cartão.
+            Data civil de vencimento no fuso America/Sao_Paulo; é a data da 1ª parcela quando parcelado.
+            Obrigatória exceto com `credit_card`, onde é calculada pelo servidor a partir do cartão.
+            A hora enviada é ignorada; respostas usam meio-dia UTC para preservar o dia entre fusos.
         installment_count:
           type: integer
           minimum: 0
           maximum: 360
-          description: Número de parcelas. 0 ou 1 é pagamento único. Não permitido para `cash`.
+          default: 1
+          description: |
+            Número de parcelas. Omitido, 0 ou 1 gera uma parcela (número 1); a resposta sempre informa pelo menos 1.
+            Máximo de 360. Não permitido para `cash` quando maior que 1.
         is_recurring:
           type: boolean
         recurrence_end:
           type: string
           format: date-time
           nullable: true
-        paid:
-          type: string
-          format: date-time
-          nullable: true
-          description: Data de pagamento
     Installment:
       type: object
       properties:
@@ -843,6 +888,7 @@ components:
         due_date:
           type: string
           format: date-time
+          description: Data civil da parcela; a resposta usa meio-dia UTC para preservar o dia entre fusos.
         amount_cents:
           type: integer
           format: int64
@@ -868,7 +914,16 @@ components:
               type: string
               pattern: "^[0-9]{4}-(0[1-9]|1[0-2])$"
               nullable: true
-              description: Fatura (mês de vencimento) do lançamento com cartão. Gerado pelo servidor a partir de `invoice_month` enviado ou da data da compra.
+              description: Fatura da primeira parcela, derivada de `installments[0]` quando houver cartão.
+            due_date:
+              type: string
+              format: date-time
+              description: Vencimento da primeira parcela, derivado de `installments[0]`.
+            installment_count:
+              type: integer
+              minimum: 1
+              maximum: 360
+              description: Número de parcelas persistidas; sempre pelo menos 1.
             recurrence_id:
               type: string
               format: uuid
@@ -895,6 +950,15 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/Transaction"
+    InstallmentPaymentInput:
+      type: object
+      properties:
+        paid_date:
+          type: string
+          format: date-time
+          nullable: true
+          description: Data do pagamento. `null` (ou campo ausente) desfaz o pagamento.
+
     CreditCardInput:
       type: object
       required: [name, closing_day, due_day]
