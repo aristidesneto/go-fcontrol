@@ -35,7 +35,7 @@ func NewTransactionRepository(db *pgxpool.Pool) *TransactionRepository {
 	return &TransactionRepository{db: db}
 }
 
-const transactionColumns = `t.id, t.user_id, t.category_id, t.credit_card_id, COALESCE(t.invoice_month, ''), t.type, t.payment_method, t.amount_cents, t.description, COALESCE(t.notes, ''), t.transaction_date, t.due_date, t.paid_date, t.installment_count, t.is_recurring, t.recurrence_end, t.created_at, t.updated_at`
+const transactionColumns = `t.id, t.user_id, t.category_id, t.credit_card_id, COALESCE(t.invoice_month, ''), t.type, t.payment_method, t.amount_cents, t.description, COALESCE(t.notes, ''), t.transaction_date, t.due_date, t.paid_date, t.installment_count, t.is_recurring, t.recurrence_end, t.recurrence_id, t.created_at, t.updated_at`
 
 // listTransactionsSQL aplica a regra de fatura: parcelado vale pela fatura da parcela ou pelo vencimento da parcela;
 // lançamento único com cartão vale pela fatura; os demais valem pela data do lançamento.
@@ -56,8 +56,8 @@ ORDER BY t.transaction_date DESC
 LIMIT $8`
 
 const insertTransactionSQL = `
-INSERT INTO transactions (id, user_id, category_id, credit_card_id, invoice_month, type, payment_method, amount_cents, description, notes, transaction_date, due_date, paid_date, installment_count, is_recurring, recurrence_end, created_at, updated_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)`
+INSERT INTO transactions (id, user_id, category_id, credit_card_id, invoice_month, type, payment_method, amount_cents, description, notes, transaction_date, due_date, paid_date, installment_count, is_recurring, recurrence_end, recurrence_id, created_at, updated_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)`
 
 const updateTransactionSQL = `
 UPDATE transactions
@@ -127,22 +127,37 @@ func (r *TransactionRepository) FindTransactionByID(ctx context.Context, id, use
 	return t, nil
 }
 
-// CreateTransaction grava o lançamento e suas parcelas na mesma transação de banco.
-func (r *TransactionRepository) CreateTransaction(ctx context.Context, t models.Transaction) error {
+// CreateTransactions grava os lançamentos e suas parcelas na mesma transação de banco.
+func (r *TransactionRepository) CreateTransactions(ctx context.Context, ts []models.Transaction) error {
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
-		return fmt.Errorf("begin create transaction: %w", err)
+		return fmt.Errorf("begin create transactions: %w", err)
 	}
 	defer tx.Rollback(ctx)
 
-	if _, err := tx.Exec(ctx, insertTransactionSQL, transactionArgs(t)...); err != nil {
-		return fmt.Errorf("insert transaction: %w", err)
-	}
-	if err := insertInstallments(ctx, tx, t); err != nil {
-		return err
+	for _, t := range ts {
+		if _, err := tx.Exec(ctx, insertTransactionSQL, transactionArgs(t)...); err != nil {
+			return fmt.Errorf("insert transaction: %w", err)
+		}
+		if err := insertInstallments(ctx, tx, t); err != nil {
+			return err
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("commit create transaction: %w", err)
+		return fmt.Errorf("commit create transactions: %w", err)
+	}
+	return nil
+}
+
+// DeleteRecurrence remove ocorrências da série. Com from, remove as de transaction_date >= from;
+// com from nil, remove a série inteira, passado e futuro.
+func (r *TransactionRepository) DeleteRecurrence(ctx context.Context, recurrenceID, userID uuid.UUID, from *time.Time) error {
+	_, err := r.db.Exec(ctx,
+		`DELETE FROM transactions WHERE user_id = $1 AND recurrence_id = $2 AND ($3::timestamptz IS NULL OR transaction_date >= $3)`,
+		userID, recurrenceID, from,
+	)
+	if err != nil {
+		return fmt.Errorf("delete recurrence: %w", err)
 	}
 	return nil
 }
@@ -243,7 +258,7 @@ func transactionArgs(t models.Transaction) []any {
 	return []any{
 		t.ID, t.UserID, t.CategoryID, t.CreditCardID, nullIfEmpty(t.InvoiceMonth), string(t.Type), string(t.PaymentMethod),
 		t.AmountCents, t.Description, t.Notes, t.TransactionDate, t.DueDate, t.Paid, t.InstallmentCount,
-		t.IsRecurring, t.RecurrenceEnd, t.CreatedAt, t.UpdatedAt,
+		t.IsRecurring, t.RecurrenceEnd, t.RecurrenceID, t.CreatedAt, t.UpdatedAt,
 	}
 }
 
@@ -252,7 +267,7 @@ func scanTransaction(row rowScanner) (models.Transaction, error) {
 	if err := row.Scan(
 		&t.ID, &t.UserID, &t.CategoryID, &t.CreditCardID, &t.InvoiceMonth, &t.Type, &t.PaymentMethod,
 		&t.AmountCents, &t.Description, &t.Notes, &t.TransactionDate, &t.DueDate, &t.Paid,
-		&t.InstallmentCount, &t.IsRecurring, &t.RecurrenceEnd, &t.CreatedAt, &t.UpdatedAt,
+		&t.InstallmentCount, &t.IsRecurring, &t.RecurrenceEnd, &t.RecurrenceID, &t.CreatedAt, &t.UpdatedAt,
 	); err != nil {
 		return models.Transaction{}, err
 	}

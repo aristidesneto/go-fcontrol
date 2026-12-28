@@ -74,6 +74,8 @@ type Transaction struct {
 	// Recorrência
 	IsRecurring   bool       `json:"is_recurring"`
 	RecurrenceEnd *time.Time `json:"recurrence_end,omitempty"`
+	// Série de recorrência: as ocorrências criadas juntas compartilham o mesmo recurrence_id; nulo sem recorrência
+	RecurrenceID *uuid.UUID `json:"recurrence_id,omitempty"`
 
 	// Parcelamento: 0 ou 1 significa pagamento único
 	InstallmentCount int           `json:"installment_count,omitempty"`

@@ -222,6 +222,12 @@ paths:
         `closing_day`, senão no mês seguinte. Dia inexistente no mês (ex.: 31 em fevereiro) usa o último dia do mês.
         Cada parcela `i` vence no `due_day` do mês `invoice_month + (i - 1)` e recebe essa fatura (`invoice_month` da parcela).
         Com qualquer outra forma de pagamento, `credit_card_id` é rejeitado.
+        Com `is_recurring: true`, o servidor cria uma série mensal: uma linha por ocorrência, todas com o mesmo
+        `recurrence_id`. A primeira ocorrência usa `transaction_date`; as demais repetem o dia do mês (dia 31 cai no
+        último dia quando o mês não tem). `recurrence_end` (opcional) é a data limite, inclusive; sem ela, a série
+        tem 60 ocorrências no total. A resposta traz a primeira ocorrência. Recorrência não aceita `installment_count > 1`
+        nem `invoice_month` enviado. Com cartão, a fatura e o vencimento de cada ocorrência são calculados pela data dela.
+        `recurrence_end` anterior a `transaction_date`, ou enviado sem `is_recurring`, retorna `422`.
       operationId: createTransaction
       requestBody:
         required: true
@@ -306,7 +312,9 @@ paths:
         a partir do novo `amount_cents` e `installment_count`. Use `installment_count: 0`
         para lançamento à vista.
         Com `credit_card`, `invoice_month` e vencimentos são recalculados pela regra do cartão
-        (ver `POST /transaction`). Envie `invoice_month` para manter uma fatura retroativa; omitido, a fatura é recalculada pela data da compra.
+        (ver `POST /transaction`).
+        Envie `invoice_month` para manter uma fatura retroativa; omitido, a fatura é recalculada pela data da compra.
+        `is_recurring` não pode ser alterado em um lançamento existente (`422`). A edição altera só esta linha: não regenera a série.
       operationId: updateTransaction
       requestBody:
         required: true
@@ -338,6 +346,19 @@ paths:
       tags: [Transaction]
       summary: Remove lançamento
       operationId: deleteTransaction
+      description: |
+        Remove o lançamento. Em lançamento recorrente, `scope` escolhe quais ocorrências da série saem.
+        `one` remove só este; `future` remove este e as de data igual ou posterior; `all` remove a série inteira.
+        `scope` em lançamento sem recorrência retorna `422`, assim como um valor fora de `one|future|all`.
+      parameters:
+        - name: scope
+          in: query
+          required: false
+          description: Escopo da remoção de série. Padrão `one`.
+          schema:
+            type: string
+            enum: [one, future, all]
+            default: one
       responses:
         "204":
           description: Removido (sem corpo)
@@ -345,6 +366,8 @@ paths:
           $ref: "#/components/responses/BadRequest"
         "404":
           $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/ValidationError"
         "500":
           $ref: "#/components/responses/InternalError"
 
@@ -846,6 +869,11 @@ components:
               pattern: "^[0-9]{4}-(0[1-9]|1[0-2])$"
               nullable: true
               description: Fatura (mês de vencimento) do lançamento com cartão. Gerado pelo servidor a partir de `invoice_month` enviado ou da data da compra.
+            recurrence_id:
+              type: string
+              format: uuid
+              nullable: true
+              description: Série da recorrência. Compartilhado por todas as ocorrências criadas juntas; `null` sem recorrência. Gerado pelo servidor.
             installments:
               type: array
               items:

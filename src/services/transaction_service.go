@@ -46,9 +46,10 @@ type TransactionFilter struct {
 type transactionStore interface {
 	ListTransactions(ctx context.Context, q repositories.TransactionQuery) ([]models.Transaction, error)
 	FindTransactionByID(ctx context.Context, id, userID uuid.UUID) (models.Transaction, error)
-	CreateTransaction(ctx context.Context, t models.Transaction) error
+	CreateTransactions(ctx context.Context, ts []models.Transaction) error
 	ReplaceTransaction(ctx context.Context, t models.Transaction) error
 	DeleteTransaction(ctx context.Context, id, userID uuid.UUID) error
+	DeleteRecurrence(ctx context.Context, recurrenceID, userID uuid.UUID, from *time.Time) error
 }
 
 // categoryFinder é o que o service precisa do repositório de categorias.
@@ -145,17 +146,61 @@ func (s *TransactionService) GetTransactionByID(ctx context.Context, userID uuid
 }
 
 func (s *TransactionService) CreateTransaction(ctx context.Context, userID uuid.UUID, in models.TransactionInput) (models.Transaction, error) {
-	t := newTransaction(userID, in)
-	t.ID = uuid.New()
-	t.CreatedAt = time.Now().UTC()
+	first := newTransaction(userID, in)
+	if err := s.validateTransaction(ctx, first); err != nil {
+		return models.Transaction{}, err
+	}
+	if first.IsRecurring && first.InvoiceMonth != "" {
+		return models.Transaction{}, &ValidationError{Fields: []FieldError{{Field: "invoice_month", Message: "invoice_month is not allowed with recurring transactions"}}}
+	}
 
-	if err := s.prepare(ctx, &t, nil); err != nil {
+	now := time.Now().UTC()
+	dates := []time.Time{first.TransactionDate}
+	var seriesID *uuid.UUID
+	if first.IsRecurring {
+		dates = recurrenceDates(first.TransactionDate, first.RecurrenceEnd)
+		id := uuid.New()
+		seriesID = &id
+	}
+
+	ts := make([]models.Transaction, len(dates))
+	for i, date := range dates {
+		t := first
+		t.ID = uuid.New()
+		t.CreatedAt = now
+		t.RecurrenceID = seriesID
+		t.TransactionDate = date
+		if i > 0 {
+			t.Paid = nil
+			t.DueDate = addMonthsEndOfMonth(first.DueDate, i)
+		}
+		if err := s.finish(ctx, &t, nil); err != nil {
+			return models.Transaction{}, err
+		}
+		ts[i] = t
+	}
+	if err := s.transactions.CreateTransactions(ctx, ts); err != nil {
 		return models.Transaction{}, err
 	}
-	if err := s.transactions.CreateTransaction(ctx, t); err != nil {
-		return models.Transaction{}, err
+	return ts[0], nil
+}
+
+// maxRecurrenceOccurrences limita a série a 60 ocorrências mensais, incluindo a primeira.
+const maxRecurrenceOccurrences = 60
+
+// recurrenceDates devolve a data de cada ocorrência mensal a partir de start, até end (inclusive)
+// e no máximo maxRecurrenceOccurrences. Sem end, vale o teto. Cada data é calculada a partir de start,
+// então um dia 31 volta a 31 nos meses que o comportam.
+func recurrenceDates(start time.Time, end *time.Time) []time.Time {
+	dates := make([]time.Time, 0, maxRecurrenceOccurrences)
+	for i := range maxRecurrenceOccurrences {
+		date := addMonthsEndOfMonth(start, i)
+		if end != nil && date.After(*end) {
+			break
+		}
+		dates = append(dates, date)
 	}
-	return t, nil
+	return dates
 }
 
 // UpdateTransaction substitui o lançamento inteiro (PUT). Datas de pagamento
@@ -171,9 +216,14 @@ func (s *TransactionService) UpdateTransaction(ctx context.Context, userID uuid.
 		return models.Transaction{}, mapTransactionNotFound(err)
 	}
 
+	if in.IsRecurring != existing.IsRecurring {
+		return models.Transaction{}, &ValidationError{Fields: []FieldError{{Field: "is_recurring", Message: "is_recurring cannot be changed on update"}}}
+	}
+
 	t := newTransaction(userID, in)
 	t.ID = oid
 	t.CreatedAt = existing.CreatedAt
+	t.RecurrenceID = existing.RecurrenceID
 	now := time.Now().UTC()
 	t.UpdatedAt = &now
 
@@ -186,12 +236,39 @@ func (s *TransactionService) UpdateTransaction(ctx context.Context, userID uuid.
 	return t, nil
 }
 
-func (s *TransactionService) DeleteTransaction(ctx context.Context, userID uuid.UUID, id string) error {
+// DeleteScope define quais lançamentos de uma série recorrente são removidos.
+type DeleteScope string
+
+const (
+	DeleteOne    DeleteScope = "one"    // só este lançamento
+	DeleteFuture DeleteScope = "future" // este e os da série com data igual ou posterior
+	DeleteAll    DeleteScope = "all"    // a série inteira, passado e futuro
+)
+
+func (s *TransactionService) DeleteTransaction(ctx context.Context, userID uuid.UUID, id string, scope DeleteScope) error {
 	oid, err := parseID("id", id)
 	if err != nil {
 		return err
 	}
-	return mapTransactionNotFound(s.transactions.DeleteTransaction(ctx, oid, userID))
+	if scope == DeleteOne {
+		return mapTransactionNotFound(s.transactions.DeleteTransaction(ctx, oid, userID))
+	}
+	if scope != DeleteFuture && scope != DeleteAll {
+		return &ValidationError{Fields: []FieldError{{Field: "scope", Message: "scope must be one, future or all"}}}
+	}
+
+	existing, err := s.transactions.FindTransactionByID(ctx, oid, userID)
+	if err != nil {
+		return mapTransactionNotFound(err)
+	}
+	if existing.RecurrenceID == nil {
+		return &ValidationError{Fields: []FieldError{{Field: "scope", Message: "scope requires a recurring transaction"}}}
+	}
+	var from *time.Time
+	if scope == DeleteFuture {
+		from = &existing.TransactionDate
+	}
+	return s.transactions.DeleteRecurrence(ctx, *existing.RecurrenceID, userID, from)
 }
 
 func newTransaction(userID uuid.UUID, in models.TransactionInput) models.Transaction {
@@ -214,11 +291,16 @@ func newTransaction(userID uuid.UUID, in models.TransactionInput) models.Transac
 	}
 }
 
-// prepare valida, define fatura/vencimento e gera as parcelas antes de persistir.
+// prepare valida e, em seguida, define fatura/vencimento e parcelas antes de persistir.
 func (s *TransactionService) prepare(ctx context.Context, t *models.Transaction, previous []models.Installment) error {
 	if err := s.validateTransaction(ctx, *t); err != nil {
 		return err
 	}
+	return s.finish(ctx, t, previous)
+}
+
+// finish define fatura/vencimento e gera as parcelas; a validação já foi feita.
+func (s *TransactionService) finish(ctx context.Context, t *models.Transaction, previous []models.Installment) error {
 	inv, err := s.applyCreditCard(ctx, t)
 	if err != nil {
 		return err
@@ -254,6 +336,16 @@ func (s *TransactionService) validateTransaction(ctx context.Context, t models.T
 	}
 	if t.InstallmentCount > 1 && t.PaymentMethod == models.CashPayment {
 		add("installment_count", "cash payments cannot have installments")
+	}
+	if t.IsRecurring {
+		if t.InstallmentCount > 1 {
+			add("installment_count", "recurring transactions cannot have installments")
+		}
+		if t.RecurrenceEnd != nil && t.RecurrenceEnd.Before(t.TransactionDate) {
+			add("recurrence_end", "recurrence_end must be on or after transaction_date")
+		}
+	} else if t.RecurrenceEnd != nil {
+		add("recurrence_end", "recurrence_end is only allowed with is_recurring")
 	}
 
 	if t.CategoryID == uuid.Nil {

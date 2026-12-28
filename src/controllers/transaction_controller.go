@@ -135,7 +135,8 @@ func (tc *TransactionController) DeleteTransaction(c *gin.Context) {
 		return
 	}
 
-	if err := tc.service.DeleteTransaction(ctx, userID, c.Param("id")); err != nil {
+	scope := services.DeleteScope(c.DefaultQuery("scope", string(services.DeleteOne)))
+	if err := tc.service.DeleteTransaction(ctx, userID, c.Param("id"), scope); err != nil {
 		transactionError(c, err)
 		return
 	}
