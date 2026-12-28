@@ -46,9 +46,13 @@ func TestDashboardRepositoryQueries(t *testing.T) {
 	insertTx := func(id uuid.UUID, user uuid.UUID, cat uuid.UUID, typ, desc string, amount int64, date time.Time, paid *time.Time, installments int) {
 		t.Helper()
 		exec(`INSERT INTO transactions (id, user_id, category_id, type, payment_method, amount_cents, description,
-			transaction_date, due_date, paid_date, installment_count, created_at)
-			VALUES ($1, $2, $3, $4, 'cash', $5, $6, $7, $7, $8, $9, $7)`,
-			id, user.String(), cat, typ, amount, desc, date, paid, installments)
+			transaction_date, installment_count, created_at)
+			VALUES ($1, $2, $3, $4, 'cash', $5, $6, $7, GREATEST($8, 1), $7)`,
+			id, user.String(), cat, typ, amount, desc, date, installments)
+		if installments <= 1 {
+			exec(`INSERT INTO installments (transaction_id, number, user_id, amount_cents, due_date, paid_date)
+				VALUES ($1, 1, $2, $3, $4, $5)`, id, user.String(), amount, date, paid)
+		}
 	}
 
 	// Compra à vista de 123,45 no dia 20/12, ainda não paga e vencendo no dia 20/12.

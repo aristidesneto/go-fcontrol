@@ -71,7 +71,6 @@ func TestCreateRecurringTransactionSharesSeries(t *testing.T) {
 
 	start := time.Date(2027, 1, 10, 12, 0, 0, 0, time.UTC)
 	end := time.Date(2027, 3, 10, 12, 0, 0, 0, time.UTC)
-	paid := start
 	first, err := svc.CreateTransaction(context.Background(), uuid.New(), models.TransactionInput{
 		CategoryID:      uuid.New(),
 		Type:            models.ExpenseTransaction,
@@ -80,7 +79,6 @@ func TestCreateRecurringTransactionSharesSeries(t *testing.T) {
 		PaymentMethod:   models.PixPayment,
 		TransactionDate: start,
 		DueDate:         start,
-		Paid:            &paid,
 		IsRecurring:     true,
 		RecurrenceEnd:   &end,
 	})
@@ -107,8 +105,11 @@ func TestCreateRecurringTransactionSharesSeries(t *testing.T) {
 			t.Fatalf("occurrence %d reuses id %v", i, occ.ID)
 		}
 		ids[occ.ID] = true
-		if (occ.Paid != nil) != (i == 0) {
-			t.Fatalf("occurrence %d paid = %v, want paid only on first", i, occ.Paid != nil)
+		if occ.InstallmentCount != 1 {
+			t.Fatalf("occurrence %d installment_count = %d, want 1", i, occ.InstallmentCount)
+		}
+		if len(occ.Installments) != 1 || occ.Installments[0].PaidDate != nil {
+			t.Fatalf("occurrence %d installments = %+v, want one unpaid installment", i, occ.Installments)
 		}
 	}
 	if want := time.Date(2027, 3, 10, 12, 0, 0, 0, time.UTC); !store.created[2].TransactionDate.Equal(want) {

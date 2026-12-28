@@ -46,11 +46,16 @@ type TransactionInput struct {
 	PaymentMethod   PaymentMethod   `json:"payment_method"`
 	TransactionDate time.Time       `json:"transaction_date"`
 	DueDate         time.Time       `json:"due_date"`
-	Paid            *time.Time      `json:"paid"`
 
-	IsRecurring      bool       `json:"is_recurring"`
-	RecurrenceEnd    *time.Time `json:"recurrence_end,omitempty"`
-	InstallmentCount int        `json:"installment_count,omitempty"`
+	IsRecurring   bool       `json:"is_recurring"`
+	RecurrenceEnd *time.Time `json:"recurrence_end,omitempty"`
+	// Omitido ou 0 é aceito como compatibilidade e persistido como 1.
+	InstallmentCount int `json:"installment_count,omitempty"`
+}
+
+// InstallmentPaymentInput é o payload de PATCH /transaction/:id/installments/:number. paid_date nulo desfaz o pagamento.
+type InstallmentPaymentInput struct {
+	PaidDate *time.Time `json:"paid_date"`
 }
 
 type Transaction struct {
@@ -59,7 +64,7 @@ type Transaction struct {
 	CategoryID uuid.UUID `json:"category_id"`
 	// Cartão usado quando payment_method é credit_card
 	CreditCardID *uuid.UUID `json:"credit_card_id,omitempty"`
-	// Mês de vencimento da fatura (YYYY-MM) do lançamento com cartão; opcional, sem ele é calculado pela data da compra
+	// Mês de vencimento informado para calcular as parcelas do cartão; não é persistido em transactions.
 	InvoiceMonth string `json:"invoice_month,omitempty"`
 
 	Type            TransactionType `json:"type"`             // Receita ou despesa
@@ -68,8 +73,7 @@ type Transaction struct {
 	Notes           string          `json:"notes,omitempty"`  // Observações
 	PaymentMethod   PaymentMethod   `json:"payment_method"`   // Forma de pagamento
 	TransactionDate time.Time       `json:"transaction_date"` // Data da despesa/receita
-	DueDate         time.Time       `json:"due_date"`         // Data de vencimento (1ª parcela, se parcelado)
-	Paid            *time.Time      `json:"paid"`             // Data de pagamento
+	DueDate         time.Time       `json:"due_date"`         // Vencimento da primeira parcela, derivado de installments
 
 	// Recorrência
 	IsRecurring   bool       `json:"is_recurring"`
@@ -77,8 +81,8 @@ type Transaction struct {
 	// Série de recorrência: as ocorrências criadas juntas compartilham o mesmo recurrence_id; nulo sem recorrência
 	RecurrenceID *uuid.UUID `json:"recurrence_id,omitempty"`
 
-	// Parcelamento: 0 ou 1 significa pagamento único
-	InstallmentCount int           `json:"installment_count,omitempty"`
+	// Número de parcelas, sempre pelo menos 1.
+	InstallmentCount int           `json:"installment_count"`
 	Installments     []Installment `json:"installments,omitempty"` // Parcelas geradas pelo servidor
 
 	CreatedAt time.Time  `json:"created_at"`

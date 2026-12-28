@@ -35,7 +35,7 @@ func NewTransactionRepository(db *pgxpool.Pool) *TransactionRepository {
 	return &TransactionRepository{db: db}
 }
 
-const transactionColumns = `t.id, t.user_id, t.category_id, t.credit_card_id, COALESCE(t.invoice_month, ''), t.type, t.payment_method, t.amount_cents, t.description, COALESCE(t.notes, ''), t.transaction_date, t.due_date, t.paid_date, t.installment_count, t.is_recurring, t.recurrence_end, t.recurrence_id, t.created_at, t.updated_at`
+const transactionColumns = `t.id, t.user_id, t.category_id, t.credit_card_id, t.type, t.payment_method, t.amount_cents, t.description, COALESCE(t.notes, ''), t.transaction_date, t.installment_count, t.is_recurring, t.recurrence_end, t.recurrence_id, t.created_at, t.updated_at`
 
 // listTransactionsSQL aplica a regra de fatura: parcelado vale pela fatura da parcela ou pelo vencimento da parcela;
 // lançamento único com cartão vale pela fatura; os demais valem pela data do lançamento.
@@ -48,22 +48,25 @@ WHERE t.user_id = $1
   AND ($4::text = '' OR t.description ILIKE '%' || $4 || '%')
   AND (
     EXISTS (SELECT 1 FROM installments i WHERE i.transaction_id = t.id AND i.invoice_month = $5)
-    OR EXISTS (SELECT 1 FROM installments i WHERE i.transaction_id = t.id AND i.invoice_month IS NULL AND i.due_date >= $6 AND i.due_date < $7)
-    OR (NOT EXISTS (SELECT 1 FROM installments i WHERE i.transaction_id = t.id) AND t.invoice_month = $5)
-    OR (NOT EXISTS (SELECT 1 FROM installments i WHERE i.transaction_id = t.id) AND t.invoice_month IS NULL AND t.transaction_date >= $6 AND t.transaction_date < $7)
+    OR EXISTS (
+      SELECT 1 FROM installments i
+      WHERE i.transaction_id = t.id AND i.invoice_month IS NULL
+        AND i.due_date >= ($6::timestamptz AT TIME ZONE 'America/Sao_Paulo')::date
+        AND i.due_date < ($7::timestamptz AT TIME ZONE 'America/Sao_Paulo')::date
+    )
   )
 ORDER BY t.transaction_date DESC
 LIMIT $8`
 
 const insertTransactionSQL = `
-INSERT INTO transactions (id, user_id, category_id, credit_card_id, invoice_month, type, payment_method, amount_cents, description, notes, transaction_date, due_date, paid_date, installment_count, is_recurring, recurrence_end, recurrence_id, created_at, updated_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)`
+INSERT INTO transactions (id, user_id, category_id, credit_card_id, type, payment_method, amount_cents, description, notes, transaction_date, installment_count, is_recurring, recurrence_end, recurrence_id, created_at, updated_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`
 
 const updateTransactionSQL = `
 UPDATE transactions
-SET category_id = $3, credit_card_id = $4, invoice_month = $5, type = $6, payment_method = $7, amount_cents = $8,
-    description = $9, notes = $10, transaction_date = $11, due_date = $12, paid_date = $13,
-    installment_count = $14, is_recurring = $15, recurrence_end = $16, updated_at = $17
+SET category_id = $3, credit_card_id = $4, type = $5, payment_method = $6, amount_cents = $7,
+    description = $8, notes = $9, transaction_date = $10,
+    installment_count = $11, is_recurring = $12, recurrence_end = $13, updated_at = $14
 WHERE id = $1 AND user_id = $2`
 
 // ListTransactions devolve os lançamentos que atendem ao filtro, com as parcelas de cada um.
@@ -101,6 +104,7 @@ func (r *TransactionRepository) ListTransactions(ctx context.Context, q Transact
 	}
 	for i := range transactions {
 		transactions[i].Installments = byTransaction[transactions[i].ID]
+		setTransactionFirstInstallment(&transactions[i])
 	}
 	return transactions, nil
 }
@@ -124,6 +128,7 @@ func (r *TransactionRepository) FindTransactionByID(ctx context.Context, id, use
 		return models.Transaction{}, err
 	}
 	t.Installments = byTransaction[t.ID]
+	setTransactionFirstInstallment(&t)
 	return t, nil
 }
 
@@ -172,8 +177,8 @@ func (r *TransactionRepository) ReplaceTransaction(ctx context.Context, t models
 	defer tx.Rollback(ctx)
 
 	tag, err := tx.Exec(ctx, updateTransactionSQL,
-		t.ID, t.UserID, t.CategoryID, t.CreditCardID, nullIfEmpty(t.InvoiceMonth), string(t.Type), string(t.PaymentMethod),
-		t.AmountCents, t.Description, t.Notes, t.TransactionDate, t.DueDate, t.Paid, t.InstallmentCount,
+		t.ID, t.UserID, t.CategoryID, t.CreditCardID, string(t.Type), string(t.PaymentMethod),
+		t.AmountCents, t.Description, t.Notes, t.TransactionDate, t.InstallmentCount,
 		t.IsRecurring, t.RecurrenceEnd, t.UpdatedAt,
 	)
 	if err != nil {
@@ -208,13 +213,43 @@ func (r *TransactionRepository) DeleteTransaction(ctx context.Context, id, userI
 	return nil
 }
 
+// SetInstallmentPaid define paid_date de uma parcela. Retorna ErrNotFound quando a parcela não existe ou é de outro usuário.
+func (r *TransactionRepository) SetInstallmentPaid(ctx context.Context, transactionID, userID uuid.UUID, number int, paid *time.Time) error {
+	tag, err := r.db.Exec(ctx, `UPDATE installments SET paid_date = $4 WHERE transaction_id = $1 AND number = $2 AND user_id = $3`,
+		transactionID, number, userID, paid,
+	)
+	if err != nil {
+		return fmt.Errorf("set installment paid: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// SetInvoicePaid define paid_date de todas as parcelas do usuário que pertencem ao cartão e à fatura (invoice_month),
+// em qualquer lançamento. Fatura sem parcelas não altera nada.
+func (r *TransactionRepository) SetInvoicePaid(ctx context.Context, userID, creditCardID uuid.UUID, invoiceMonth string, paid *time.Time) error {
+	_, err := r.db.Exec(ctx, `UPDATE installments i SET paid_date = $4
+		FROM transactions t
+		WHERE t.id = i.transaction_id AND i.user_id = $1 AND t.credit_card_id = $2 AND i.invoice_month = $3`,
+		userID, creditCardID, invoiceMonth, paid,
+	)
+	if err != nil {
+		return fmt.Errorf("set invoice paid: %w", err)
+	}
+	return nil
+}
+
 func (r *TransactionRepository) installmentsByTransaction(ctx context.Context, ids []uuid.UUID) (map[uuid.UUID][]models.Installment, error) {
 	keys := make([]string, len(ids))
 	for i, id := range ids {
 		keys[i] = id.String()
 	}
 	rows, err := r.db.Query(ctx,
-		`SELECT transaction_id, number, amount_cents, due_date, COALESCE(invoice_month, ''), paid_date
+		`SELECT transaction_id, number, amount_cents,
+		       (due_date::timestamp + TIME '12:00:00') AT TIME ZONE 'UTC',
+	       COALESCE(invoice_month, ''), paid_date
 		FROM installments
 		WHERE transaction_id = ANY($1::uuid[])
 		ORDER BY transaction_id, number`,
@@ -240,6 +275,14 @@ func (r *TransactionRepository) installmentsByTransaction(ctx context.Context, i
 	return byTransaction, nil
 }
 
+func setTransactionFirstInstallment(t *models.Transaction) {
+	if len(t.Installments) == 0 {
+		return
+	}
+	t.DueDate = t.Installments[0].DueDate
+	t.InvoiceMonth = t.Installments[0].InvoiceMonth
+}
+
 func insertInstallments(ctx context.Context, tx pgx.Tx, t models.Transaction) error {
 	for _, inst := range t.Installments {
 		if _, err := tx.Exec(ctx,
@@ -256,8 +299,8 @@ func insertInstallments(ctx context.Context, tx pgx.Tx, t models.Transaction) er
 // transactionArgs são os valores de insertTransactionSQL, na ordem das colunas.
 func transactionArgs(t models.Transaction) []any {
 	return []any{
-		t.ID, t.UserID, t.CategoryID, t.CreditCardID, nullIfEmpty(t.InvoiceMonth), string(t.Type), string(t.PaymentMethod),
-		t.AmountCents, t.Description, t.Notes, t.TransactionDate, t.DueDate, t.Paid, t.InstallmentCount,
+		t.ID, t.UserID, t.CategoryID, t.CreditCardID, string(t.Type), string(t.PaymentMethod),
+		t.AmountCents, t.Description, t.Notes, t.TransactionDate, t.InstallmentCount,
 		t.IsRecurring, t.RecurrenceEnd, t.RecurrenceID, t.CreatedAt, t.UpdatedAt,
 	}
 }
@@ -265,8 +308,8 @@ func transactionArgs(t models.Transaction) []any {
 func scanTransaction(row rowScanner) (models.Transaction, error) {
 	var t models.Transaction
 	if err := row.Scan(
-		&t.ID, &t.UserID, &t.CategoryID, &t.CreditCardID, &t.InvoiceMonth, &t.Type, &t.PaymentMethod,
-		&t.AmountCents, &t.Description, &t.Notes, &t.TransactionDate, &t.DueDate, &t.Paid,
+		&t.ID, &t.UserID, &t.CategoryID, &t.CreditCardID, &t.Type, &t.PaymentMethod,
+		&t.AmountCents, &t.Description, &t.Notes, &t.TransactionDate,
 		&t.InstallmentCount, &t.IsRecurring, &t.RecurrenceEnd, &t.RecurrenceID, &t.CreatedAt, &t.UpdatedAt,
 	); err != nil {
 		return models.Transaction{}, err

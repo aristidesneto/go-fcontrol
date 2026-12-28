@@ -19,6 +19,7 @@ const maxInstallments = 360
 var (
 	ErrInvalidID           = errors.New("invalid id")
 	ErrTransactionNotFound = errors.New("transaction not found")
+	ErrInstallmentNotFound = errors.New("installment not found")
 )
 
 type FieldError struct {
@@ -48,6 +49,8 @@ type transactionStore interface {
 	FindTransactionByID(ctx context.Context, id, userID uuid.UUID) (models.Transaction, error)
 	CreateTransactions(ctx context.Context, ts []models.Transaction) error
 	ReplaceTransaction(ctx context.Context, t models.Transaction) error
+	SetInstallmentPaid(ctx context.Context, transactionID, userID uuid.UUID, number int, paid *time.Time) error
+	SetInvoicePaid(ctx context.Context, userID, creditCardID uuid.UUID, invoiceMonth string, paid *time.Time) error
 	DeleteTransaction(ctx context.Context, id, userID uuid.UUID) error
 	DeleteRecurrence(ctx context.Context, recurrenceID, userID uuid.UUID, from *time.Time) error
 }
@@ -171,7 +174,6 @@ func (s *TransactionService) CreateTransaction(ctx context.Context, userID uuid.
 		t.RecurrenceID = seriesID
 		t.TransactionDate = date
 		if i > 0 {
-			t.Paid = nil
 			t.DueDate = addMonthsEndOfMonth(first.DueDate, i)
 		}
 		if err := s.finish(ctx, &t, nil); err != nil {
@@ -203,8 +205,8 @@ func recurrenceDates(start time.Time, end *time.Time) []time.Time {
 	return dates
 }
 
-// UpdateTransaction substitui o lançamento inteiro (PUT). Datas de pagamento
-// das parcelas são preservadas quando a quantidade de parcelas não muda.
+// UpdateTransaction substitui o lançamento inteiro (PUT). O pagamento das parcelas
+// é preservado pelo número da parcela, mesmo quando a quantidade muda.
 func (s *TransactionService) UpdateTransaction(ctx context.Context, userID uuid.UUID, id string, in models.TransactionInput) (models.Transaction, error) {
 	oid, err := parseID("id", id)
 	if err != nil {
@@ -234,6 +236,49 @@ func (s *TransactionService) UpdateTransaction(ctx context.Context, userID uuid.
 		return models.Transaction{}, mapTransactionNotFound(err)
 	}
 	return t, nil
+}
+
+// SetInstallmentPaid define ou remove (paid nulo) o pagamento de uma parcela. Com cartão, o pagamento vale
+// para a fatura: todas as parcelas do mesmo cartão e invoice_month, de qualquer lançamento do usuário.
+// Retorna o lançamento após a alteração.
+func (s *TransactionService) SetInstallmentPaid(ctx context.Context, userID uuid.UUID, id string, number int, paid *time.Time) (models.Transaction, error) {
+	oid, err := parseID("id", id)
+	if err != nil {
+		return models.Transaction{}, err
+	}
+
+	existing, err := s.transactions.FindTransactionByID(ctx, oid, userID)
+	if err != nil {
+		return models.Transaction{}, mapTransactionNotFound(err)
+	}
+	inst, ok := findInstallment(existing.Installments, number)
+	if !ok {
+		return models.Transaction{}, ErrInstallmentNotFound
+	}
+
+	if existing.CreditCardID != nil {
+		err = s.transactions.SetInvoicePaid(ctx, userID, *existing.CreditCardID, inst.InvoiceMonth, paid)
+	} else {
+		err = s.transactions.SetInstallmentPaid(ctx, oid, userID, number, paid)
+	}
+	if err != nil {
+		return models.Transaction{}, mapTransactionNotFound(err)
+	}
+
+	updated, err := s.transactions.FindTransactionByID(ctx, oid, userID)
+	if err != nil {
+		return models.Transaction{}, mapTransactionNotFound(err)
+	}
+	return updated, nil
+}
+
+func findInstallment(installments []models.Installment, number int) (models.Installment, bool) {
+	for _, inst := range installments {
+		if inst.Number == number {
+			return inst, true
+		}
+	}
+	return models.Installment{}, false
 }
 
 // DeleteScope define quais lançamentos de uma série recorrente são removidos.
@@ -284,7 +329,6 @@ func newTransaction(userID uuid.UUID, in models.TransactionInput) models.Transac
 		PaymentMethod:    in.PaymentMethod,
 		TransactionDate:  in.TransactionDate,
 		DueDate:          in.DueDate,
-		Paid:             in.Paid,
 		IsRecurring:      in.IsRecurring,
 		RecurrenceEnd:    in.RecurrenceEnd,
 		InstallmentCount: in.InstallmentCount,
@@ -305,6 +349,7 @@ func (s *TransactionService) finish(ctx context.Context, t *models.Transaction, 
 	if err != nil {
 		return err
 	}
+	t.DueDate = normalizeFinancialDate(t.DueDate)
 	t.Installments = buildSchedule(*t, inv, previous)
 	t.InstallmentCount = normalizeInstallmentCount(t.InstallmentCount)
 	return nil
@@ -418,18 +463,19 @@ func (s *TransactionService) applyCreditCard(ctx context.Context, t *models.Tran
 	return &cardInvoice{card: card, firstDue: firstDue}, nil
 }
 
-// buildSchedule gera as parcelas de um lançamento. Sem parcelamento retorna nil.
+// buildSchedule gera as parcelas de um lançamento. Sem parcelamento, a única parcela é a 1.
 // O valor é dividido em centavos; a diferença de arredondamento vai para a última parcela.
 // Com cartão (inv não nulo), cada parcela pertence à fatura do seu mês e vence no dia de vencimento do cartão.
 func buildSchedule(t models.Transaction, inv *cardInvoice, previous []models.Installment) []models.Installment {
-	count := t.InstallmentCount
-	if count <= 1 {
-		return nil
-	}
+	count := max(t.InstallmentCount, 1)
 
 	baseCents := t.AmountCents / int64(count)
 	remainder := t.AmountCents - baseCents*int64(count)
 
+	paidByNumber := make(map[int]*time.Time, len(previous))
+	for _, p := range previous {
+		paidByNumber[p.Number] = p.PaidDate
+	}
 	installments := make([]models.Installment, count)
 	for i := range installments {
 		cents := baseCents
@@ -447,9 +493,7 @@ func buildSchedule(t models.Transaction, inv *cardInvoice, previous []models.Ins
 			inst.InvoiceMonth = dueMonth.Format("2006-01")
 			inst.DueDate = dueDateIn(dueMonth, inv.card.DueDay)
 		}
-		if len(previous) == count {
-			inst.PaidDate = previous[i].PaidDate
-		}
+		inst.PaidDate = paidByNumber[inst.Number]
 		installments[i] = inst
 	}
 
@@ -487,9 +531,16 @@ func daysIn(year int, month time.Month) int {
 
 func normalizeInstallmentCount(count int) int {
 	if count <= 1 {
-		return 0
+		return 1
 	}
 	return count
+}
+
+// normalizeFinancialDate preserva o dia civil no fuso financeiro e usa meio-dia UTC
+// para que a data não mude ao atravessar fusos horários na persistência/API.
+func normalizeFinancialDate(date time.Time) time.Time {
+	year, month, day := date.In(financeLocation).Date()
+	return time.Date(year, month, day, 12, 0, 0, 0, time.UTC)
 }
 
 func isValidPaymentMethod(m models.PaymentMethod) bool {

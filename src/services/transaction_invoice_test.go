@@ -84,6 +84,15 @@ func TestBuildScheduleRetroactiveInvoiceMonth(t *testing.T) {
 	checkCardSchedule(t, got, []string{"2026-11", "2026-12"}, []string{"2026-11-10", "2026-12-10"}, []int64{3000, 3000})
 }
 
+func TestNormalizeFinancialDateUsesSaoPauloCalendarDay(t *testing.T) {
+	input := time.Date(2027, 1, 1, 1, 0, 0, 0, time.UTC)
+	got := normalizeFinancialDate(input)
+	want := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+	if !got.Equal(want) {
+		t.Fatalf("normalizeFinancialDate(%v) = %v, want %v", input, got, want)
+	}
+}
+
 func checkCardSchedule(t *testing.T, got []models.Installment, wantInvoices, wantDues []string, wantAmounts []int64) {
 	t.Helper()
 	if len(got) != len(wantInvoices) {

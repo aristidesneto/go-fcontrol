@@ -10,24 +10,16 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// dashboardPartsCTE gera uma linha por parcela e uma por lançamento sem parcelas, com o mês de competência.
-// A regra é a de listTransactionsSQL: parcela vale pela fatura ou pelo vencimento; lançamento sem parcelas
-// vale pela fatura ou pela data da compra. O fuso é America/Sao_Paulo, como em services.financeLocation.
+// dashboardPartsCTE gera uma linha por parcela, com o mês de competência. Todo lançamento tem ao menos a parcela 1.
+// A parcela vale pela fatura ou pelo vencimento. O fuso é America/Sao_Paulo, como em services.financeLocation.
 const dashboardPartsCTE = `
 WITH parts AS (
 	SELECT t.id AS transaction_id, t.category_id, t.type,
 	       i.amount_cents, i.due_date, i.paid_date,
-	       COALESCE(i.invoice_month::text, to_char(i.due_date AT TIME ZONE 'America/Sao_Paulo', 'YYYY-MM')) AS month
+	       COALESCE(i.invoice_month::text, to_char(i.due_date, 'YYYY-MM')) AS month
 	FROM transactions t
 	JOIN installments i ON i.transaction_id = t.id
 	WHERE t.user_id = $1
-	UNION ALL
-	SELECT t.id, t.category_id, t.type,
-	       t.amount_cents, t.due_date, t.paid_date,
-	       COALESCE(t.invoice_month::text, to_char(t.transaction_date AT TIME ZONE 'America/Sao_Paulo', 'YYYY-MM'))
-	FROM transactions t
-	WHERE t.user_id = $1
-	  AND NOT EXISTS (SELECT 1 FROM installments i WHERE i.transaction_id = t.id)
 )`
 
 const dashboardMonthlySQL = dashboardPartsCTE + `
@@ -39,13 +31,18 @@ GROUP BY month, type`
 const dashboardDueSoonSQL = dashboardPartsCTE + `
 SELECT COUNT(*), COALESCE(SUM(amount_cents), 0)::bigint
 FROM parts
-WHERE type = 'expense' AND paid_date IS NULL AND due_date >= $2 AND due_date < $3`
+WHERE type = 'expense' AND paid_date IS NULL
+  AND due_date >= ($2::timestamptz AT TIME ZONE 'America/Sao_Paulo')::date
+  AND due_date < ($3::timestamptz AT TIME ZONE 'America/Sao_Paulo')::date`
 
 const dashboardDueItemsSQL = dashboardPartsCTE + `
-SELECT p.transaction_id, t.description, p.due_date, p.amount_cents
+SELECT p.transaction_id, t.description,
+       (p.due_date::timestamp + TIME '12:00:00') AT TIME ZONE 'UTC', p.amount_cents
 FROM parts p
 JOIN transactions t ON t.id = p.transaction_id
-WHERE p.type = 'expense' AND p.paid_date IS NULL AND p.due_date >= $2 AND p.due_date < $3
+WHERE p.type = 'expense' AND p.paid_date IS NULL
+  AND p.due_date >= ($2::timestamptz AT TIME ZONE 'America/Sao_Paulo')::date
+  AND p.due_date < ($3::timestamptz AT TIME ZONE 'America/Sao_Paulo')::date
 ORDER BY p.due_date, p.transaction_id
 LIMIT $4`
 
