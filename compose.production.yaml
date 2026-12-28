@@ -5,8 +5,8 @@ services:
       - .env
     environment:
       DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}?sslmode=${POSTGRES_SSLMODE}
-    ports:
-      - "8888:8080"
+    expose:
+      - "8080"
     depends_on:
       postgres:
         condition: service_healthy
@@ -45,6 +45,7 @@ services:
 
 networks:
   fcontrol:
+    name: fcontrol
     driver: bridge
 
 volumes:
