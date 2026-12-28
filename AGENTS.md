@@ -91,6 +91,14 @@ Controllers (padrão a seguir):
 - CORS: origens explícitas. Não usar `*` com credenciais.
 - Não logar senha, token, refresh token ou body de request.
 
+### Importação de faturas de cartão
+
+- `POST /credit-card/:id/import` recebe CSV por `multipart/form-data`; a prévia (`dry_run=true`, padrão) não grava. A confirmação (`dry_run=false`) reconcilia e grava o lote atomicamente.
+- `purchase_reference` é o mês da fatura, não o identificador da compra. `purchase_id` identifica a compra dentro do usuário e cartão; use o mesmo valor nas faturas seguintes. Para compras já cadastradas sem vínculo, a prévia apresenta candidatas para confirmação explícita com `transaction_id`. `action=new` confirma uma compra distinta.
+- Não presumir que compras parecidas sejam duplicatas nem sobrescrever categoria ou pagamento de uma compra conciliada. Parcelas anteriores criadas na importação ficam em aberto. O contrato de CSV, os limites e a resolução de conflitos estão em `openapi.yaml` e `README.md`.
+- A tabela `credit_card_import_identities` é uma associação de importação sem `id` próprio, identificada por `(user_id, credit_card_id, purchase_id)` e vinculada ao lançamento pelo mesmo usuário e cartão. Essa exceção não substitui a regra de `id` UUID para tabelas de recursos.
+- CSVs de faturas podem conter dados financeiros pessoais; não adicioná-los a commits nem usá-los como fixtures em testes automatizados.
+
 ## Banco de dados (PostgreSQL)
 
 ### Migrations (`migrations/`)
