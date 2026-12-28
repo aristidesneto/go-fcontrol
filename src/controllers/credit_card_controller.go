@@ -8,6 +8,7 @@ import (
 	"go-fcontrol-api/src/services"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -144,6 +145,106 @@ func (cc *CreditCardController) DeleteCreditCard(c *gin.Context) {
 	}
 
 	c.Status(http.StatusNoContent)
+}
+
+// maxInvoicePaymentBodyBytes limita o body do PATCH de pagamento da fatura.
+const maxInvoicePaymentBodyBytes = 1024
+
+// GetCreditCardSummary devolve, por cartão, a fatura do mês (query month, padrão mês atual) e o limite usado.
+func (cc *CreditCardController) GetCreditCardSummary(c *gin.Context) {
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
+	defer cancel()
+
+	userID, ok := middlewares.CurrentUserID(c)
+	if !ok {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "Unauthorized"})
+		return
+	}
+
+	summaries, err := cc.service.GetCreditCardSummary(ctx, userID, c.Query("month"))
+	if err != nil {
+		creditCardError(c, err)
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"message": "ok",
+		"data":    summaries,
+	})
+}
+
+// GetCreditCardInvoice devolve o cabeçalho da fatura e uma página dos itens (query month, page, page_size).
+func (cc *CreditCardController) GetCreditCardInvoice(c *gin.Context) {
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
+	defer cancel()
+
+	userID, id, ok := creditCardParams(c)
+	if !ok {
+		return
+	}
+	page, ok := queryInt(c, "page", 1)
+	if !ok {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid page or page_size"})
+		return
+	}
+	pageSize, ok := queryInt(c, "page_size", 50)
+	if !ok {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid page or page_size"})
+		return
+	}
+
+	invoice, err := cc.service.GetCreditCardInvoice(ctx, userID, id, c.Query("month"), page, pageSize)
+	if err != nil {
+		creditCardError(c, err)
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"message": "ok",
+		"data":    invoice,
+	})
+}
+
+// PayCreditCardInvoice marca ou desmarca o pagamento de todas as parcelas da fatura do mês (query month).
+func (cc *CreditCardController) PayCreditCardInvoice(c *gin.Context) {
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
+	defer cancel()
+
+	userID, id, ok := creditCardParams(c)
+	if !ok {
+		return
+	}
+
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxInvoicePaymentBodyBytes)
+	var input models.InvoicePaymentInput
+	if err := c.ShouldBindJSON(&input); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request body"})
+		return
+	}
+
+	header, err := cc.service.PayCreditCardInvoice(ctx, userID, id, c.Query("month"), input.PaidDate)
+	if err != nil {
+		creditCardError(c, err)
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"message": "Invoice updated",
+		"data":    header,
+	})
+}
+
+// queryInt lê um inteiro opcional da query string. Retorna def quando ausente; ok=false quando não é inteiro.
+func queryInt(c *gin.Context, key string, def int) (int, bool) {
+	raw := c.Query(key)
+	if raw == "" {
+		return def, true
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, false
+	}
+	return n, true
 }
 
 // creditCardParams lê o usuário do token e o id da rota. Responde 401 ou 400 e retorna ok=false quando inválidos.

@@ -227,20 +227,6 @@ func (r *TransactionRepository) SetInstallmentPaid(ctx context.Context, transact
 	return nil
 }
 
-// SetInvoicePaid define paid_date de todas as parcelas do usuário que pertencem ao cartão e à fatura (invoice_month),
-// em qualquer lançamento. Fatura sem parcelas não altera nada.
-func (r *TransactionRepository) SetInvoicePaid(ctx context.Context, userID, creditCardID uuid.UUID, invoiceMonth string, paid *time.Time) error {
-	_, err := r.db.Exec(ctx, `UPDATE installments i SET paid_date = $4
-		FROM transactions t
-		WHERE t.id = i.transaction_id AND i.user_id = $1 AND t.credit_card_id = $2 AND i.invoice_month = $3`,
-		userID, creditCardID, invoiceMonth, paid,
-	)
-	if err != nil {
-		return fmt.Errorf("set invoice paid: %w", err)
-	}
-	return nil
-}
-
 func (r *TransactionRepository) installmentsByTransaction(ctx context.Context, ids []uuid.UUID) (map[uuid.UUID][]models.Installment, error) {
 	keys := make([]string, len(ids))
 	for i, id := range ids {

@@ -15,13 +15,10 @@ import (
 // installmentPaymentStore registra as chamadas de pagamento e devolve o lançamento informado.
 type installmentPaymentStore struct {
 	transactionStore
-	found        models.Transaction
-	findErr      error
-	installment  *time.Time
-	invoiceCalls int
-	invoiceCard  uuid.UUID
-	invoiceMonth string
-	instCalls    int
+	found       models.Transaction
+	findErr     error
+	installment *time.Time
+	instCalls   int
 }
 
 func (s *installmentPaymentStore) FindTransactionByID(_ context.Context, _, _ uuid.UUID) (models.Transaction, error) {
@@ -34,12 +31,22 @@ func (s *installmentPaymentStore) SetInstallmentPaid(_ context.Context, _, _ uui
 	return nil
 }
 
-func (s *installmentPaymentStore) SetInvoicePaid(_ context.Context, _, cardID uuid.UUID, month string, paid *time.Time) error {
-	s.invoiceCalls++
-	s.invoiceCard = cardID
-	s.invoiceMonth = month
-	s.installment = paid
-	return nil
+// invoicePaymentCards é o cartão falso que registra a marcação de fatura.
+type invoicePaymentCards struct {
+	calls int
+	card  uuid.UUID
+	month string
+}
+
+func (c *invoicePaymentCards) FindByID(_ context.Context, id, _ uuid.UUID) (models.CreditCard, error) {
+	return models.CreditCard{ID: id}, nil
+}
+
+func (c *invoicePaymentCards) SetInvoicePaid(_ context.Context, _, cardID uuid.UUID, month string, _ *time.Time) (int64, error) {
+	c.calls++
+	c.card = cardID
+	c.month = month
+	return 1, nil
 }
 
 func TestSetInstallmentPaidCardMarksWholeInvoice(t *testing.T) {
@@ -52,16 +59,17 @@ func TestSetInstallmentPaidCardMarksWholeInvoice(t *testing.T) {
 			{Number: 2, InvoiceMonth: "2027-02"},
 		},
 	}}
-	svc := NewTransactionService(store, nil, nil)
+	cards := &invoicePaymentCards{}
+	svc := NewTransactionService(store, nil, cards)
 
 	if _, err := svc.SetInstallmentPaid(context.Background(), uuid.New(), uuid.New().String(), 1, &paidAt); err != nil {
 		t.Fatalf("SetInstallmentPaid() error = %v", err)
 	}
-	if store.invoiceCalls != 1 || store.instCalls != 0 {
-		t.Fatalf("invoice calls = %d, installment calls = %d; want 1 and 0", store.invoiceCalls, store.instCalls)
+	if cards.calls != 1 || store.instCalls != 0 {
+		t.Fatalf("invoice calls = %d, installment calls = %d; want 1 and 0", cards.calls, store.instCalls)
 	}
-	if store.invoiceCard != card || store.invoiceMonth != "2027-01" {
-		t.Fatalf("SetInvoicePaid(card=%v, month=%q), want (%v, 2027-01)", store.invoiceCard, store.invoiceMonth, card)
+	if cards.card != card || cards.month != "2027-01" {
+		t.Fatalf("SetInvoicePaid(card=%v, month=%q), want (%v, 2027-01)", cards.card, cards.month, card)
 	}
 }
 
@@ -73,8 +81,8 @@ func TestSetInstallmentPaidWithoutInstallmentReturnsNotFound(t *testing.T) {
 	if !errors.Is(err, ErrInstallmentNotFound) {
 		t.Fatalf("error = %v, want ErrInstallmentNotFound", err)
 	}
-	if store.instCalls != 0 || store.invoiceCalls != 0 {
-		t.Fatalf("store called for missing installment: installment=%d invoice=%d", store.instCalls, store.invoiceCalls)
+	if store.instCalls != 0 {
+		t.Fatalf("store called for missing installment: installment=%d", store.instCalls)
 	}
 }
 

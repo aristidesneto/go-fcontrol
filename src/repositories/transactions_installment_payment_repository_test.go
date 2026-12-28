@@ -78,10 +78,11 @@ func TestSetInstallmentPaidAndInvoicePaid(t *testing.T) {
 	}
 
 	repo := NewTransactionRepository(pool)
+	cardRepo := NewCreditCardRepository(pool)
 	paid := time.Date(2027, 1, 12, 0, 0, 0, 0, time.UTC)
 
 	t.Run("fatura marca parcelas da mesma fatura em todos os lançamentos do cartão", func(t *testing.T) {
-		if err := repo.SetInvoicePaid(ctx, owner.ID, card, "2027-01", &paid); err != nil {
+		if _, err := cardRepo.SetInvoicePaid(ctx, owner.ID, card, "2027-01", &paid); err != nil {
 			t.Fatalf("SetInvoicePaid: %v", err)
 		}
 		if !paidOf(notebook, 1) || !paidOf(mercado, 1) {
@@ -96,7 +97,7 @@ func TestSetInstallmentPaidAndInvoicePaid(t *testing.T) {
 	})
 
 	t.Run("fatura com paid nulo desfaz o pagamento", func(t *testing.T) {
-		if err := repo.SetInvoicePaid(ctx, owner.ID, card, "2027-01", nil); err != nil {
+		if _, err := cardRepo.SetInvoicePaid(ctx, owner.ID, card, "2027-01", nil); err != nil {
 			t.Fatalf("SetInvoicePaid(nil): %v", err)
 		}
 		if paidOf(notebook, 1) || paidOf(mercado, 1) {

@@ -81,7 +81,10 @@ func InitRouter(router *gin.Engine) error {
 	creditCard := router.Group("/credit-card", middlewares.RequireAuth(tokens))
 	{
 		creditCard.GET("", creditCardController.GetCreditCards)
+		creditCard.GET("/summary", creditCardController.GetCreditCardSummary)
 		creditCard.GET("/:id", creditCardController.GetCreditCardByID)
+		creditCard.GET("/:id/invoice", creditCardController.GetCreditCardInvoice)
+		creditCard.PATCH("/:id/invoice", creditCardController.PayCreditCardInvoice)
 		creditCard.POST("", creditCardController.CreateCreditCard)
 		creditCard.PUT("/:id", creditCardController.UpdateCreditCard)
 		creditCard.DELETE("/:id", creditCardController.DeleteCreditCard)

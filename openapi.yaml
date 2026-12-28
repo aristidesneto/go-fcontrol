@@ -586,6 +586,36 @@ paths:
         "500":
           $ref: "#/components/responses/InternalError"
 
+  /credit-card/summary:
+    get:
+      tags: [CreditCard]
+      summary: Resumo mensal dos cartões
+      description: |
+        Uma linha por cartão do usuário (até 100), com a fatura do mês e o limite usado.
+
+        - `invoice_month`: mês de vencimento da fatura (`YYYY-MM`). Padrão: mês atual em America/Sao_Paulo.
+        - `invoice_status`: `empty` (sem parcelas), `unpaid` (nenhuma parcela paga), `partial` ou `paid`.
+        - `closing_date` e `due_date`: datas civis `YYYY-MM-DD`; dia inexistente no mês usa o último dia.
+        - `best_purchase_day`: igual a `closing_day`. Gerado pelo servidor.
+        - `used_limit_cents`: soma de `amount_cents` das parcelas do cartão com `paid_date` nulo e `invoice_month` a partir do mês atual, sem teto superior. Parcelas de faturas passadas não pagas não entram; parcelas futuras já pagas também não.
+        - `available_limit_cents`: `limit_cents - used_limit_cents`. Pode ser negativo (limite estourado). `null` quando o cartão não tem limite.
+      operationId: getCreditCardSummary
+      parameters:
+        - $ref: "#/components/parameters/InvoiceMonth"
+      responses:
+        "200":
+          description: Resumo dos cartões
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreditCardSummaryListResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
   /credit-card/{id}:
     parameters:
       - $ref: "#/components/parameters/CreditCardId"
@@ -663,6 +693,89 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /credit-card/{id}/invoice:
+    parameters:
+      - $ref: "#/components/parameters/CreditCardId"
+    get:
+      tags: [CreditCard]
+      summary: Fatura do cartão no mês
+      description: |
+        Cabeçalho da fatura (totais, status e datas) e uma página dos itens (parcelas), ordenados por data da compra, id do lançamento e número da parcela.
+
+        `total_items` e os totais do cabeçalho consideram a fatura inteira, não só a página.
+        `closing_date` e `due_date` são `YYYY-MM-DD`; `paid_date` (cabeçalho e itens) é data-hora ISO 8601, por exemplo `2026-12-15T12:00:00Z`.
+        Retorna 404 se o cartão não existir ou pertencer a outro usuário.
+      operationId: getCreditCardInvoice
+      parameters:
+        - $ref: "#/components/parameters/InvoiceMonth"
+        - $ref: "#/components/parameters/InvoicePage"
+        - $ref: "#/components/parameters/InvoicePageSize"
+      responses:
+        "200":
+          description: Fatura com uma página de itens
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message:
+                    type: string
+                    example: ok
+                  data:
+                    $ref: "#/components/schemas/CreditCardInvoice"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    patch:
+      tags: [CreditCard]
+      summary: Marca ou desfaz o pagamento da fatura
+      description: |
+        Define `paid_date` em todas as parcelas do cartão cujo `invoice_month` é o mês informado. `null` desfaz o pagamento.
+
+        Não há registro de fatura separado: o status é derivado das parcelas. Fatura sem parcelas retorna 422 no campo `month`.
+        Retorna o cabeçalho recalculado.
+      operationId: payCreditCardInvoice
+      parameters:
+        - $ref: "#/components/parameters/InvoiceMonth"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/InvoicePaymentInput"
+            example:
+              paid_date: "2026-12-15"
+      responses:
+        "200":
+          description: Cabeçalho da fatura atualizado
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message:
+                    type: string
+                    example: Invoice updated
+                  data:
+                    $ref: "#/components/schemas/CreditCardInvoiceHeader"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/ValidationError"
         "500":
           $ref: "#/components/responses/InternalError"
 
@@ -789,6 +902,34 @@ components:
         type: string
         format: uuid
         example: 0195f3a2-7c1e-7b00-8000-00000000c002
+    InvoiceMonth:
+      name: month
+      in: query
+      required: false
+      description: "Mês da fatura (`YYYY-MM`, mês de vencimento). Padrão: mês atual em America/Sao_Paulo. Formato inválido retorna 422."
+      schema:
+        type: string
+        pattern: "^[0-9]{4}-(0[1-9]|1[0-2])$"
+        example: "2026-12"
+    InvoicePage:
+      name: page
+      in: query
+      required: false
+      description: Página dos itens, a partir de 1. Valor não inteiro retorna 400; menor que 1 retorna 422.
+      schema:
+        type: integer
+        minimum: 1
+        default: 1
+    InvoicePageSize:
+      name: page_size
+      in: query
+      required: false
+      description: Itens por página (1 a 100). Valor não inteiro retorna 400; fora da faixa retorna 422.
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 50
 
   schemas:
     AuthResponse:
@@ -1008,6 +1149,157 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/CreditCard"
+    CreditCardSummary:
+      type: object
+      properties:
+        credit_card_id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        closing_day:
+          type: integer
+        due_day:
+          type: integer
+        limit_cents:
+          type: integer
+          format: int64
+          nullable: true
+        invoice_month:
+          type: string
+          example: "2026-12"
+        closing_date:
+          type: string
+          format: date
+          example: "2026-12-10"
+        due_date:
+          type: string
+          format: date
+          example: "2026-12-20"
+        invoice_total_cents:
+          type: integer
+          format: int64
+        invoice_paid_cents:
+          type: integer
+          format: int64
+        invoice_status:
+          type: string
+          enum: [empty, unpaid, partial, paid]
+        installments_count:
+          type: integer
+        used_limit_cents:
+          type: integer
+          format: int64
+          description: Limite usado conforme a regra descrita em `GET /credit-card/summary`. Gerado pelo servidor.
+        available_limit_cents:
+          type: integer
+          format: int64
+          nullable: true
+          description: Pode ser negativo. `null` sem limite. Gerado pelo servidor.
+        best_purchase_day:
+          type: integer
+          description: Igual a `closing_day`. Gerado pelo servidor.
+    CreditCardSummaryListResponse:
+      type: object
+      properties:
+        message:
+          type: string
+          example: ok
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/CreditCardSummary"
+    CreditCardInvoiceHeader:
+      type: object
+      properties:
+        credit_card_id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        invoice_month:
+          type: string
+          example: "2026-12"
+        closing_date:
+          type: string
+          format: date
+        due_date:
+          type: string
+          format: date
+        total_cents:
+          type: integer
+          format: int64
+        paid_cents:
+          type: integer
+          format: int64
+        installments_count:
+          type: integer
+        status:
+          type: string
+          enum: [empty, unpaid, partial, paid]
+        paid_date:
+          type: string
+          format: date-time
+          nullable: true
+          description: Presente quando a fatura está `paid`. Gerado pelo servidor.
+    CreditCardInvoiceItem:
+      type: object
+      properties:
+        transaction_id:
+          type: string
+          format: uuid
+        description:
+          type: string
+        category_id:
+          type: string
+          format: uuid
+        number:
+          type: integer
+          description: Número da parcela
+        installment_count:
+          type: integer
+        amount_cents:
+          type: integer
+          format: int64
+        paid_date:
+          type: string
+          format: date-time
+          nullable: true
+        purchase_date:
+          type: string
+          format: date-time
+    InvoicePagination:
+      type: object
+      properties:
+        page:
+          type: integer
+        page_size:
+          type: integer
+        total_items:
+          type: integer
+          description: Total de itens da fatura inteira
+        total_pages:
+          type: integer
+    CreditCardInvoice:
+      allOf:
+        - $ref: "#/components/schemas/CreditCardInvoiceHeader"
+        - type: object
+          properties:
+            items:
+              type: array
+              items:
+                $ref: "#/components/schemas/CreditCardInvoiceItem"
+            pagination:
+              $ref: "#/components/schemas/InvoicePagination"
+    InvoicePaymentInput:
+      type: object
+      properties:
+        paid_date:
+          type: string
+          format: date
+          nullable: true
+          example: "2026-12-15"
+          description: Data civil do pagamento (`YYYY-MM-DD`). `null` (ou campo ausente) desfaz o pagamento. Data inválida retorna 422 no campo `paid_date`.
     CategoryInput:
       type: object
       properties:

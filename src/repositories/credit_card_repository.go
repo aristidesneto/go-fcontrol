@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"go-fcontrol-api/src/models"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -19,6 +20,23 @@ var ErrInUse = errors.New("repositories: resource in use")
 const pgForeignKeyViolation = "23503"
 
 const creditCardColumns = `id, user_id, name, closing_day, due_day, limit_cents, created_at, updated_at`
+
+// CardTotals são os totais de um cartão no mês informado e o limite usado por parcelas em aberto.
+type CardTotals struct {
+	CreditCardID      uuid.UUID
+	InvoiceTotalCents int64
+	InvoicePaidCents  int64
+	InstallmentsCount int
+	OpenCents         int64
+}
+
+// InvoiceTotals são os totais de uma fatura. PaidDate é o maior paid_date entre as parcelas pagas.
+type InvoiceTotals struct {
+	TotalCents        int64
+	PaidCents         int64
+	InstallmentsCount int
+	PaidDate          *time.Time
+}
 
 type CreditCardRepository struct {
 	db *pgxpool.Pool
@@ -110,6 +128,110 @@ func (r *CreditCardRepository) DeleteCreditCard(ctx context.Context, id, userID 
 		return ErrNotFound
 	}
 	return nil
+}
+
+// CardSummaryTotals agrega por cartão com parcelas: a fatura do mês (month, YYYY-MM) e o limite usado,
+// que soma as parcelas não pagas de faturas a partir do mês atual (today, YYYY-MM). Parcelas de meses passados
+// não pagas não entram no limite. Cartões sem parcelas nessas condições não aparecem no resultado.
+func (r *CreditCardRepository) CardSummaryTotals(ctx context.Context, userID uuid.UUID, month, today string) ([]CardTotals, error) {
+	rows, err := r.db.Query(ctx,
+		`SELECT t.credit_card_id,
+			COALESCE(SUM(i.amount_cents) FILTER (WHERE i.invoice_month = $2), 0)::bigint,
+			COALESCE(SUM(i.amount_cents) FILTER (WHERE i.invoice_month = $2 AND i.paid_date IS NOT NULL), 0)::bigint,
+			COUNT(*) FILTER (WHERE i.invoice_month = $2),
+			COALESCE(SUM(i.amount_cents) FILTER (WHERE i.paid_date IS NULL AND i.invoice_month >= $3), 0)::bigint
+		 FROM installments i
+		 JOIN transactions t ON t.id = i.transaction_id
+		 WHERE i.user_id = $1 AND t.credit_card_id IS NOT NULL
+		   AND (i.invoice_month = $2 OR (i.paid_date IS NULL AND i.invoice_month >= $3))
+		 GROUP BY t.credit_card_id`,
+		userID, month, today,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("card summary totals: %w", err)
+	}
+	defer rows.Close()
+
+	var totals []CardTotals
+	for rows.Next() {
+		var t CardTotals
+		var count int64
+		if err := rows.Scan(&t.CreditCardID, &t.InvoiceTotalCents, &t.InvoicePaidCents, &count, &t.OpenCents); err != nil {
+			return nil, fmt.Errorf("scan card summary totals: %w", err)
+		}
+		t.InstallmentsCount = int(count)
+		totals = append(totals, t)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate card summary totals: %w", err)
+	}
+	return totals, nil
+}
+
+// InvoiceTotals devolve os totais da fatura do cartão no mês de vencimento (invoice_month, YYYY-MM).
+func (r *CreditCardRepository) InvoiceTotals(ctx context.Context, userID, cardID uuid.UUID, month string) (InvoiceTotals, error) {
+	var totals InvoiceTotals
+	var count int64
+	err := r.db.QueryRow(ctx,
+		`SELECT COALESCE(SUM(i.amount_cents), 0)::bigint,
+			COALESCE(SUM(i.amount_cents) FILTER (WHERE i.paid_date IS NOT NULL), 0)::bigint,
+			COUNT(*),
+			MAX(i.paid_date)
+		 FROM installments i
+		 JOIN transactions t ON t.id = i.transaction_id
+		 WHERE i.user_id = $1 AND t.credit_card_id = $2 AND i.invoice_month = $3`,
+		userID, cardID, month,
+	).Scan(&totals.TotalCents, &totals.PaidCents, &count, &totals.PaidDate)
+	if err != nil {
+		return InvoiceTotals{}, fmt.Errorf("invoice totals: %w", err)
+	}
+	totals.InstallmentsCount = int(count)
+	return totals, nil
+}
+
+// InvoiceItems devolve uma página das parcelas da fatura, na ordem da compra e do número da parcela.
+func (r *CreditCardRepository) InvoiceItems(ctx context.Context, userID, cardID uuid.UUID, month string, limit, offset int) ([]models.CreditCardInvoiceItem, error) {
+	rows, err := r.db.Query(ctx,
+		`SELECT t.id, t.description, t.category_id, i.number, t.installment_count, i.amount_cents, i.paid_date, t.transaction_date
+		 FROM installments i
+		 JOIN transactions t ON t.id = i.transaction_id
+		 WHERE i.user_id = $1 AND t.credit_card_id = $2 AND i.invoice_month = $3
+		 ORDER BY t.transaction_date, t.id, i.number
+		 LIMIT $4 OFFSET $5`,
+		userID, cardID, month, limit, offset,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("invoice items: %w", err)
+	}
+	defer rows.Close()
+
+	items := make([]models.CreditCardInvoiceItem, 0, limit)
+	for rows.Next() {
+		var it models.CreditCardInvoiceItem
+		if err := rows.Scan(&it.TransactionID, &it.Description, &it.CategoryID, &it.Number, &it.InstallmentCount,
+			&it.AmountCents, &it.PaidDate, &it.PurchaseDate); err != nil {
+			return nil, fmt.Errorf("scan invoice item: %w", err)
+		}
+		items = append(items, it)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate invoice items: %w", err)
+	}
+	return items, nil
+}
+
+// SetInvoicePaid define paid_date de todas as parcelas do usuário que pertencem ao cartão e à fatura (invoice_month),
+// em qualquer lançamento. paid nulo desfaz o pagamento. Retorna o número de parcelas da fatura; zero quando não há.
+func (r *CreditCardRepository) SetInvoicePaid(ctx context.Context, userID, cardID uuid.UUID, invoiceMonth string, paid *time.Time) (int64, error) {
+	tag, err := r.db.Exec(ctx, `UPDATE installments i SET paid_date = $4
+		FROM transactions t
+		WHERE t.id = i.transaction_id AND i.user_id = $1 AND t.credit_card_id = $2 AND i.invoice_month = $3`,
+		userID, cardID, invoiceMonth, paid,
+	)
+	if err != nil {
+		return 0, fmt.Errorf("set invoice paid: %w", err)
+	}
+	return tag.RowsAffected(), nil
 }
 
 type rowScanner interface {

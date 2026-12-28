@@ -50,7 +50,6 @@ type transactionStore interface {
 	CreateTransactions(ctx context.Context, ts []models.Transaction) error
 	ReplaceTransaction(ctx context.Context, t models.Transaction) error
 	SetInstallmentPaid(ctx context.Context, transactionID, userID uuid.UUID, number int, paid *time.Time) error
-	SetInvoicePaid(ctx context.Context, userID, creditCardID uuid.UUID, invoiceMonth string, paid *time.Time) error
 	DeleteTransaction(ctx context.Context, id, userID uuid.UUID) error
 	DeleteRecurrence(ctx context.Context, recurrenceID, userID uuid.UUID, from *time.Time) error
 }
@@ -63,6 +62,7 @@ type categoryFinder interface {
 // creditCardFinder é o que o service precisa do repositório de cartões.
 type creditCardFinder interface {
 	FindByID(ctx context.Context, id, userID uuid.UUID) (models.CreditCard, error)
+	SetInvoicePaid(ctx context.Context, userID, cardID uuid.UUID, invoiceMonth string, paid *time.Time) (int64, error)
 }
 
 // financeLocation define o fuso usado para determinar o mês.
@@ -257,7 +257,7 @@ func (s *TransactionService) SetInstallmentPaid(ctx context.Context, userID uuid
 	}
 
 	if existing.CreditCardID != nil {
-		err = s.transactions.SetInvoicePaid(ctx, userID, *existing.CreditCardID, inst.InvoiceMonth, paid)
+		_, err = s.cards.SetInvoicePaid(ctx, userID, *existing.CreditCardID, inst.InvoiceMonth, paid)
 	} else {
 		err = s.transactions.SetInstallmentPaid(ctx, oid, userID, number, paid)
 	}
