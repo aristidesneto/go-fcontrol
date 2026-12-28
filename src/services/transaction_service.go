@@ -48,6 +48,7 @@ type transactionStore interface {
 	ListTransactions(ctx context.Context, q repositories.TransactionQuery) ([]models.Transaction, error)
 	FindTransactionByID(ctx context.Context, id, userID uuid.UUID) (models.Transaction, error)
 	CreateTransactions(ctx context.Context, ts []models.Transaction) error
+	ReconcileCreditCardImport(ctx context.Context, userID, cardID uuid.UUID, dryRun bool, lookups []models.CreditCardImportLookup, resolve func([][]models.CreditCardImportMatch) ([]models.CreditCardImportWrite, error)) error
 	ReplaceTransaction(ctx context.Context, t models.Transaction) error
 	SetInstallmentPaid(ctx context.Context, transactionID, userID uuid.UUID, number int, paid *time.Time) error
 	DeleteTransaction(ctx context.Context, id, userID uuid.UUID) error

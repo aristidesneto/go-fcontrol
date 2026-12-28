@@ -60,7 +60,7 @@ paths:
                   type: string
                   format: password
             example:
-              email: aristides@example.com
+              email: pessoa@example.com
               password: senha-forte-123
       responses:
         "200":
@@ -296,7 +296,9 @@ paths:
         Com cartão, vale para a fatura: todas as parcelas do usuário no mesmo cartão e `invoice_month`,
         em qualquer lançamento, são marcadas ou desmarcadas juntas.
         Lançamentos à vista também têm a parcela 1; por isso, atualizar o pagamento da parcela `number: 1` é válido.
-        Retorna `404` somente quando o lançamento ou o número da parcela não existe.
+        Data de pagamento em RFC 3339; corpo JSON limitado a 1024 bytes. Número não inteiro retorna
+        `400`; número inteiro sem parcela correspondente (inclusive zero ou negativo) retorna `404`.
+        Retorna `404` também quando o lançamento não existe ou pertence a outro usuário.
         Responde com o lançamento atualizado.
       operationId: setInstallmentPaid
       requestBody:
@@ -696,6 +698,218 @@ paths:
         "500":
           $ref: "#/components/responses/InternalError"
 
+  /credit-card/{id}/import:
+    parameters:
+      - $ref: "#/components/parameters/CreditCardId"
+    post:
+      tags: [CreditCard]
+      summary: Prévia ou importação de fatura CSV
+      operationId: importCreditCardCSV
+      description: |
+        O corpo multipart completo, inclusive campos e delimitadores, é limitado a 1 MiB (1.048.576 bytes).
+        Envie exatamente um arquivo `file`, um `category_id`, um `invoice_month` não vazio e, se presente,
+        um `dry_run` com o texto literal `true` ou `false`. O cartão da rota e a categoria de despesa
+        informada devem pertencer ao usuário autenticado. A categoria é aplicada às compras novas,
+        sem alterar a categoria das compras existentes.
+
+        O CSV deve usar UTF-8 sem BOM, separador ponto e vírgula e no mínimo uma e no máximo 500
+        linhas de dados. Campos aceitam aspas CSV; espaços nas extremidades dos dados são removidos e
+        caracteres nulos são rejeitados. O cabeçalho deve ter exatamente os nomes abaixo, sem espaços
+        adicionais, com maiúsculas e minúsculas conforme mostrado. As sete primeiras colunas são obrigatórias:
+        `purchase_date;description;installment;total_installments;amount;purchase_total_amount;purchase_reference`.
+        Podem ser acrescentadas, consecutivamente e nesta ordem, as colunas opcionais `purchase_id`,
+        `transaction_id` e `action`. Assim, são aceitos cabeçalhos de 7, 8, 9 ou 10 colunas;
+        cada linha deve ter o mesmo número de campos do cabeçalho. Para enviar `transaction_id`
+        ou `action` sem preencher as colunas opcionais anteriores, inclua-as vazias.
+        `purchase_date` é uma data civil válida `YYYY-MM-DD` a partir do ano 0001; `description`
+        é obrigatória e não pode ficar vazia após remover espaços. `installment` e `total_installments`
+        são inteiros de 1 a 360, e a parcela não pode superar o total (use `1;1` para parcela única).
+        `amount` é o valor positivo da parcela na fatura; `purchase_total_amount` é o total positivo
+        da compra, obrigatório para compras parceladas e opcional para parcela única (quando omitido,
+        usa-se `amount`). Os valores em reais aceitam apenas dígitos e, opcionalmente, vírgula com uma
+        ou duas casas decimais: por exemplo, `10`, `10,5` ou `10,50`. Não são aceitos sinais,
+        separador de milhar ou ponto decimal. A conversão para centavos é exata e limitada a int64.
+        `purchase_reference` é opcional; quando preenchido, deve ser igual a `invoice_month`.
+        Não é um identificador de compra.
+
+        `purchase_id` é opcional, tem no máximo 128 caracteres após remover espaços e identifica
+        estavelmente uma compra por usuário e cartão. Use o mesmo valor nas faturas de uma compra
+        parcelada. A compra e suas parcelas devem ser compatíveis; repetir uma fatura compatível com esse identificador é
+        idempotente. `transaction_id` é o UUID de uma compra existente, usado para confirmar
+        explicitamente o vínculo com uma candidata apresentada na prévia. Deve pertencer ao mesmo
+        usuário e cartão e corresponder à compra e às parcelas. `action` pode ficar vazia ou conter
+        `new`: use `new` para confirmar que a linha representa uma compra nova distinta das
+        candidatas, mesmo quando forem indistinguíveis. Não combine `new` com `transaction_id`
+        ou com `purchase_id` já vinculado a uma compra. A mesma compra não pode ser vinculada a dois
+        `purchase_id` diferentes. Um `purchase_id` ainda não vinculado não confirma sozinho uma
+        candidata existente: escolha-a com `transaction_id` ou use `action=new` para outra compra.
+
+        Para uma compra nova, o total em centavos é dividido pela quantidade de parcelas e o resto
+        fica na última; `amount` deve coincidir com a parcela gerada. Na parcela única, isso exige
+        que o total informado seja igual a `amount`. Uma compra existente pode ser conciliada quando
+        a parcela indicada tem o valor informado, mesmo que seu cronograma original seja diferente
+        do gerado atualmente. A fatura informada corresponde à parcela indicada no CSV; as demais
+        parcelas são distribuídas nos meses respectivos. O cronograma deve caber nos anos 0001 a 9999.
+        Todas as parcelas de uma compra nova, inclusive as anteriores e as de faturas já pagas,
+        começam em aberto: importar não registra pagamento. Para pagá-las ou desmarcá-las, use o
+        PATCH da fatura ou da parcela correspondente. Compras existentes mantêm seus pagamentos.
+        Dados inválidos retornam `422` também na prévia; erros de linha usam o número físico no CSV,
+        com cabeçalho na linha 1, por exemplo `lines[2].amount` ou `lines[2]`.
+
+        Com `dry_run` omitido ou `true`, a prévia não grava e informa `lines` e `has_conflicts`.
+        Cada linha é `new`, `existing` ou `review`, com UUIDs de candidatas quando houver. A lista
+        `transactions` contém um lançamento por linha, na mesma ordem de `lines`. Na prévia, uma
+        linha `new` ou `review` contém uma proposta com UUID gerado temporariamente. Uma linha
+        `existing` normalmente contém um lançamento já persistido, mas pode apontar para uma compra
+        proposta em linha anterior do mesmo lote com o mesmo `purchase_id`. Nesse caso seu UUID
+        também é temporário. UUIDs temporários não devem ser usados como `transaction_id` e podem
+        mudar em outra prévia ou confirmação; use UUIDs de compras já existentes em `candidates`.
+        Sem identidade estável, mesmo uma candidata exata exige confirmação manual: reenvie o CSV
+        com a coluna `transaction_id` preenchida com o UUID escolhido, ou com `action=new` se for
+        uma compra realmente distinta. Sem candidata, a compra nova é importada normalmente.
+        Linhas idênticas sem identidades distintas não são presumidas como uma única compra;
+        ambiguidades no mesmo lote também exigem escolha explícita. Uma divergência entre `amount`
+        e o cronograma gerado para uma compra nova aparece como `review` na prévia e impede a
+        confirmação. Em migração de um CSV de sete colunas, acrescente as
+        colunas opcionais em ordem, preservando vazias as que não forem usadas. Por exemplo,
+        para confirmar a candidata exibida na prévia, reenvie a linha com este formato:
+
+        ```text
+        purchase_date;description;installment;total_installments;amount;purchase_total_amount;purchase_reference;purchase_id;transaction_id
+        2026-09-03;Compra exemplo;2;10;10,00;100,00;2026-11;;0195f3a2-7c1e-7b00-8000-00000000c001
+        ```
+
+        Para afirmar que essa linha é uma compra nova distinta, deixe `purchase_id` e
+        `transaction_id` vazios e acrescente `action` ao cabeçalho e `new` à linha:
+
+        ```text
+        purchase_date;description;installment;total_installments;amount;purchase_total_amount;purchase_reference;purchase_id;transaction_id;action
+        2026-09-03;Compra exemplo;2;10;10,00;100,00;2026-11;;;new
+        ```
+
+        Com `dry_run=false`, confirma-se o lote inteiro em uma transação. A conciliação é
+        revalidada sob bloqueio por usuário e cartão antes da gravação. Linhas `review` sem escolha,
+        identidades incompatíveis ou outras falhas de validação retornam `422` sem efeitos em
+        nenhuma linha. Uma compra existente compatível não é regravada e mantém sua categoria e
+        pagamentos, inclusive na reimportação da mesma fatura. A confirmação também devolve um
+        lançamento por linha; uma linha `existing` pode apenas associar um novo `purchase_id` ao
+        lançamento existente. `candidates` lista UUIDs existentes compatíveis, inclusive em linhas
+        que não exigem revisão; em `review`, `message` explica o conflito.
+
+        Exemplo fictício para uma prévia (substitua as variáveis por valores do usuário autenticado):
+
+        ```sh
+        cat > fatura-exemplo.csv <<'CSV'
+        purchase_date;description;installment;total_installments;amount;purchase_total_amount;purchase_reference;purchase_id
+        2026-11-03;Compra exemplo;2;3;10,00;30,00;2026-12;compra-exemplo-1
+        CSV
+        curl -X POST "http://localhost:8080/credit-card/$CARD_ID/import" \
+          -H "Authorization: Bearer $ACCESS_TOKEN" \
+          -F "file=@fatura-exemplo.csv;type=text/csv" \
+          -F "category_id=$CATEGORY_ID" -F "invoice_month=2026-12" -F "dry_run=true"
+        ```
+
+        Revise `lines` e `has_conflicts`. Depois de resolver eventuais conflitos no arquivo, repita
+        a requisição com `dry_run=false` para confirmar; uma prévia não reserva nem grava compras.
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file, category_id, invoice_month]
+              properties:
+                file:
+                  type: string
+                  format: binary
+                  description: Um arquivo CSV UTF-8, com cabeçalho e 1 a 500 linhas de dados, conforme descrito acima.
+                category_id:
+                  type: string
+                  format: uuid
+                  description: Categoria de despesa do usuário, aplicada às compras novas; as existentes mantêm sua categoria.
+                invoice_month:
+                  type: string
+                  pattern: "^(?!0000)[0-9]{4}-(0[1-9]|1[0-2])$"
+                  example: "2026-12"
+                  description: Mês de vencimento da fatura importada, de 0001-01 a 9999-12.
+                dry_run:
+                  type: boolean
+                  default: true
+                  description: Campo multipart textual; somente `true` ou `false` em minúsculas. Omitido, usa `true`.
+            encoding:
+              file:
+                contentType: text/csv
+      responses:
+        "200":
+          description: Prévia sem gravação
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreditCardImportResponse"
+              example:
+                message: ok
+                data:
+                  dry_run: true
+                  transactions:
+                    - id: 0195f3a2-7c1e-7b00-8000-00000000d004
+                      user_id: 0195f3a2-7c1e-7b00-8000-00000000a001
+                      category_id: 0195f3a2-7c1e-7b00-8000-00000000c001
+                      credit_card_id: 0195f3a2-7c1e-7b00-8000-00000000c002
+                      invoice_month: "2026-11"
+                      type: expense
+                      amount_cents: 3000
+                      description: Compra exemplo
+                      payment_method: credit_card
+                      transaction_date: "2026-11-03T12:00:00Z"
+                      due_date: "2026-11-10T12:00:00Z"
+                      is_recurring: false
+                      installment_count: 3
+                      installments:
+                        - {number: 1, due_date: "2026-11-10T12:00:00Z", amount_cents: 1000, invoice_month: "2026-11"}
+                        - {number: 2, due_date: "2026-12-10T12:00:00Z", amount_cents: 1000, invoice_month: "2026-12"}
+                        - {number: 3, due_date: "2027-01-10T12:00:00Z", amount_cents: 1000, invoice_month: "2027-01"}
+                      created_at: "2026-12-28T12:00:00Z"
+                      updated_at: null
+                  lines:
+                    - line: 2
+                      status: review
+                      candidates: [0195f3a2-7c1e-7b00-8000-00000000d003]
+                      message: escolha uma candidata com transaction_id ou use action=new para criar uma compra distinta
+                  has_conflicts: true
+        "201":
+          description: Importação confirmada
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreditCardImportResponse"
+        "400":
+          description: Multipart inválido, corpo maior que 1 MiB, campos obrigatórios ausentes ou duplicados, UUID inválido ou dry_run inválido ou duplicado.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: Cartão não encontrado, quando o serviço retorna esse erro.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "422":
+          description: CSV, mês, cartão ou categoria inválido, identidade incompatível ou conciliação pendente; nenhuma linha é gravada.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ValidationErrorResponse"
+              example:
+                error: Validation failed
+                fields:
+                  - field: lines[2].amount
+                    message: informe um valor positivo em reais, com até duas casas decimais separadas por vírgula
+        "500":
+          $ref: "#/components/responses/InternalError"
+
   /credit-card/{id}/invoice:
     parameters:
       - $ref: "#/components/parameters/CreditCardId"
@@ -740,7 +954,8 @@ paths:
       tags: [CreditCard]
       summary: Marca ou desfaz o pagamento da fatura
       description: |
-        Define `paid_date` em todas as parcelas do cartão cujo `invoice_month` é o mês informado. `null` desfaz o pagamento.
+        Define `paid_date` em todas as parcelas do cartão cujo `invoice_month` é o mês informado.
+        A entrada é uma data civil `YYYY-MM-DD`, armazenada às 12:00 UTC; `null` ou campo ausente desfaz o pagamento.
 
         Não há registro de fatura separado: o status é derivado das parcelas. Fatura sem parcelas retorna 422 no campo `month`.
         Retorna o cabeçalho recalculado.
@@ -845,8 +1060,8 @@ paths:
             schema:
               $ref: "#/components/schemas/UserInput"
             example:
-              name: Aristides
-              email: aristides@example.com
+              name: Pessoa Exemplo
+              email: pessoa@example.com
               password: senha-forte-123
       responses:
         "201":
@@ -970,6 +1185,7 @@ components:
       properties:
         category_id:
           type: string
+          format: uuid
           description: UUID de categoria existente, do mesmo usuário e do mesmo tipo do lançamento
         type:
           $ref: "#/components/schemas/TransactionType"
@@ -986,6 +1202,7 @@ components:
           $ref: "#/components/schemas/PaymentMethod"
         credit_card_id:
           type: string
+          format: uuid
           description: UUID do cartão (`/credit-card`). Obrigatório com `credit_card`, proibido nas demais formas de pagamento.
         invoice_month:
           type: string
@@ -994,7 +1211,7 @@ components:
           description: |
             Mês de vencimento da fatura (`YYYY-MM`) do lançamento com cartão. Opcional; permite lançar despesas retroativas.
             Ex.: `2026-11` vence no `due_day` de novembro/2026. Sem o campo, o servidor usa a fatura da data da compra.
-            Ignorado (removido) nas demais formas de pagamento.
+            Um valor não vazio nas demais formas de pagamento é rejeitado com 422.
         transaction_date:
           type: string
           format: date-time
@@ -1038,6 +1255,7 @@ components:
           type: string
           format: date-time
           nullable: true
+          description: Data de pagamento; omitido quando a parcela está em aberto.
         invoice_month:
           type: string
           pattern: "^[0-9]{4}-(0[1-9]|1[0-2])$"
@@ -1050,12 +1268,17 @@ components:
           properties:
             id:
               type: string
+              format: uuid
               example: 0195f3a2-7c1e-7b00-8000-00000000d003
+            user_id:
+              type: string
+              format: uuid
+              description: UUID do usuário autenticado, gerado pelo servidor a partir do token.
             invoice_month:
               type: string
               pattern: "^[0-9]{4}-(0[1-9]|1[0-2])$"
               nullable: true
-              description: Fatura da primeira parcela, derivada de `installments[0]` quando houver cartão.
+              description: Fatura da primeira parcela, derivada de `installments[0]` quando houver cartão; omitida sem cartão.
             due_date:
               type: string
               format: date-time
@@ -1069,7 +1292,7 @@ components:
               type: string
               format: uuid
               nullable: true
-              description: Série da recorrência. Compartilhado por todas as ocorrências criadas juntas; `null` sem recorrência. Gerado pelo servidor.
+              description: Série da recorrência, compartilhada pelas ocorrências criadas juntas; omitido sem recorrência. Gerado pelo servidor.
             installments:
               type: array
               items:
@@ -1082,6 +1305,57 @@ components:
               type: string
               format: date-time
               nullable: true
+    CreditCardImportResponse:
+      type: object
+      properties:
+        message:
+          type: string
+          example: ok
+        data:
+          type: object
+          required: [dry_run, transactions, lines, has_conflicts]
+          properties:
+            dry_run:
+              type: boolean
+              description: Indica se o resultado é uma prévia sem gravação.
+            transactions:
+              type: array
+              items:
+                $ref: "#/components/schemas/Transaction"
+              description: Um lançamento por linha, na ordem de `lines`. Na prévia, propostas recebem UUID temporário, inclusive quando referidas por linhas posteriores do lote.
+            lines:
+              type: array
+              description: Resultado da conciliação por linha do CSV.
+              items:
+                $ref: "#/components/schemas/CreditCardImportLine"
+            has_conflicts:
+              type: boolean
+              description: Indica que há linhas que exigem revisão ou possuem conflito.
+    CreditCardImportLine:
+      type: object
+      required: [line, status, candidates]
+      properties:
+        line:
+          type: integer
+          minimum: 2
+          description: Número físico da linha CSV, com cabeçalho na linha 1.
+        status:
+          type: string
+          enum: [new, existing, review]
+          description: Nova compra, compra existente compatível ou linha que exige revisão, respectivamente.
+        transaction_id:
+          type: string
+          format: uuid
+          description: UUID da compra vinculada, inclusive proposta em linha anterior do mesmo lote; omitido nas demais linhas. Em prévia, UUID de proposta é temporário.
+        candidates:
+          type: array
+          description: UUIDs das compras existentes compatíveis, mesmo quando não há revisão; vazio quando não houver.
+          items:
+            type: string
+            format: uuid
+        message:
+          type: string
+          description: Explicação opcional para a linha ou conflito.
     TransactionListResponse:
       type: object
       properties:
@@ -1131,7 +1405,12 @@ components:
           properties:
             id:
               type: string
+              format: uuid
               example: 0195f3a2-7c1e-7b00-8000-00000000c002
+            user_id:
+              type: string
+              format: uuid
+              description: UUID do usuário autenticado, gerado pelo servidor a partir do token.
             created_at:
               type: string
               format: date-time
@@ -1241,7 +1520,7 @@ components:
           type: string
           format: date-time
           nullable: true
-          description: Presente quando a fatura está `paid`. Gerado pelo servidor.
+          description: Maior data de pagamento das parcelas quando a fatura está `paid`; `null` nos demais estados. Gerado pelo servidor.
     CreditCardInvoiceItem:
       type: object
       properties:

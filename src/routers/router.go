@@ -23,9 +23,9 @@ func InitRouter(router *gin.Engine) error {
 	categoryRepo := repositories.NewCategoryRepository(configs.DB)
 	creditCardRepo := repositories.NewCreditCardRepository(configs.DB)
 	transactionRepo := repositories.NewTransactionRepository(configs.DB)
-	transactionController := controllers.NewTransactionController(
-		services.NewTransactionService(transactionRepo, categoryRepo, creditCardRepo),
-	)
+	transactionService := services.NewTransactionService(transactionRepo, categoryRepo, creditCardRepo)
+	transactionController := controllers.NewTransactionController(transactionService)
+	creditCardImportController := controllers.NewCreditCardImportController(transactionService)
 	expense := router.Group("/transaction", middlewares.RequireAuth(tokens))
 	{
 		expense.GET("", transactionController.GetTransaction)
@@ -85,6 +85,7 @@ func InitRouter(router *gin.Engine) error {
 		creditCard.GET("/:id", creditCardController.GetCreditCardByID)
 		creditCard.GET("/:id/invoice", creditCardController.GetCreditCardInvoice)
 		creditCard.PATCH("/:id/invoice", creditCardController.PayCreditCardInvoice)
+		creditCard.POST("/:id/import", creditCardImportController.ImportCSV)
 		creditCard.POST("", creditCardController.CreateCreditCard)
 		creditCard.PUT("/:id", creditCardController.UpdateCreditCard)
 		creditCard.DELETE("/:id", creditCardController.DeleteCreditCard)
