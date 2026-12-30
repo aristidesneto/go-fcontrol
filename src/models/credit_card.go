@@ -11,6 +11,7 @@ type CreditCard struct {
 	ID         uuid.UUID  `json:"id"`
 	UserID     uuid.UUID  `json:"user_id"`
 	Name       string     `json:"name"`
+	LastFour   *string    `json:"last_four"`   // Últimos 4 dígitos do cartão; só para diferenciar cartões. Null quando não informado
 	ClosingDay int        `json:"closing_day"` // Dia do fechamento da fatura (1-31)
 	DueDay     int        `json:"due_day"`     // Dia do vencimento da fatura (1-31)
 	LimitCents *int64     `json:"limit_cents"` // Limite em centavos; null quando não informado
@@ -22,6 +23,7 @@ type CreditCard struct {
 type CreditCardInput struct {
 	UserID     uuid.UUID `json:"-"`
 	Name       string    `json:"name"`
+	LastFour   *string   `json:"last_four"`
 	ClosingDay int       `json:"closing_day"`
 	DueDay     int       `json:"due_day"`
 	LimitCents *int64    `json:"limit_cents"`
@@ -31,6 +33,7 @@ type CreditCardInput struct {
 type CreditCardSummary struct {
 	CreditCardID        uuid.UUID `json:"credit_card_id"`
 	Name                string    `json:"name"`
+	LastFour            *string   `json:"last_four"`
 	ClosingDay          int       `json:"closing_day"`
 	DueDay              int       `json:"due_day"`
 	LimitCents          *int64    `json:"limit_cents"`
@@ -62,14 +65,15 @@ type CreditCardInvoiceHeader struct {
 
 // CreditCardInvoiceItem é uma parcela que compõe a fatura.
 type CreditCardInvoiceItem struct {
-	TransactionID    uuid.UUID  `json:"transaction_id"`
-	Description      string     `json:"description"`
-	CategoryID       uuid.UUID  `json:"category_id"`
-	Number           int        `json:"number"`
-	InstallmentCount int        `json:"installment_count"`
-	AmountCents      int64      `json:"amount_cents"`
-	PaidDate         *time.Time `json:"paid_date"`
-	PurchaseDate     time.Time  `json:"purchase_date"`
+	TransactionID    uuid.UUID       `json:"transaction_id"`
+	Description      string          `json:"description"`
+	Type             TransactionType `json:"type"`
+	CategoryID       uuid.UUID       `json:"category_id"`
+	Number           int             `json:"number"`
+	InstallmentCount int             `json:"installment_count"`
+	AmountCents      int64           `json:"amount_cents"`
+	PaidDate         *time.Time      `json:"paid_date"`
+	PurchaseDate     time.Time       `json:"purchase_date"`
 }
 
 // CreditCardInvoice é a fatura com uma página de itens.

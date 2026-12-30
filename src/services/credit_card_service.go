@@ -92,6 +92,7 @@ func (s *CreditCardService) GetCreditCardSummary(ctx context.Context, userID uui
 		summary := models.CreditCardSummary{
 			CreditCardID:      card.ID,
 			Name:              card.Name,
+			LastFour:          card.LastFour,
 			ClosingDay:        card.ClosingDay,
 			DueDay:            card.DueDay,
 			LimitCents:        card.LimitCents,
@@ -247,10 +248,10 @@ func invoiceStatus(count int, total, paid int64) string {
 	switch {
 	case count == 0:
 		return invoiceStatusEmpty
+	case paid == 0 && total != 0:
+		return invoiceStatusUnpaid
 	case paid >= total:
 		return invoiceStatusPaid
-	case paid == 0:
-		return invoiceStatusUnpaid
 	default:
 		return invoiceStatusPartial
 	}
@@ -270,6 +271,7 @@ func (s *CreditCardService) CreateCreditCard(ctx context.Context, input models.C
 		ID:         id,
 		UserID:     input.UserID,
 		Name:       input.Name,
+		LastFour:   input.LastFour,
 		ClosingDay: input.ClosingDay,
 		DueDay:     input.DueDay,
 		LimitCents: input.LimitCents,
@@ -295,6 +297,7 @@ func (s *CreditCardService) UpdateCreditCard(ctx context.Context, userID, id uui
 		ID:         id,
 		UserID:     userID,
 		Name:       input.Name,
+		LastFour:   input.LastFour,
 		ClosingDay: input.ClosingDay,
 		DueDay:     input.DueDay,
 		LimitCents: input.LimitCents,
@@ -317,6 +320,18 @@ func (s *CreditCardService) DeleteCreditCard(ctx context.Context, userID, id uui
 		return ErrCreditCardInUse
 	}
 	return err
+}
+
+func isLastFour(s string) bool {
+	if len(s) != 4 {
+		return false
+	}
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func validateCreditCardInput(in models.CreditCardInput) error {
@@ -342,6 +357,9 @@ func validateCreditCardInput(in models.CreditCardInput) error {
 	}
 	if in.LimitCents != nil && *in.LimitCents < 0 {
 		add("limit_cents", "limit_cents must be zero or greater")
+	}
+	if in.LastFour != nil && !isLastFour(*in.LastFour) {
+		add("last_four", "last_four must be exactly 4 digits")
 	}
 
 	if len(fields) > 0 {

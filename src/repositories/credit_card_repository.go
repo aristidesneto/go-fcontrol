@@ -19,7 +19,7 @@ var ErrInUse = errors.New("repositories: resource in use")
 // pgForeignKeyViolation é o código SQLSTATE de violação de chave estrangeira.
 const pgForeignKeyViolation = "23503"
 
-const creditCardColumns = `id, user_id, name, closing_day, due_day, limit_cents, created_at, updated_at`
+const creditCardColumns = `id, user_id, name, closing_day, due_day, limit_cents, created_at, updated_at, last_four`
 
 // CardTotals são os totais de um cartão no mês informado e o limite usado por parcelas em aberto.
 type CardTotals struct {
@@ -86,9 +86,9 @@ func (r *CreditCardRepository) FindByID(ctx context.Context, id, userID uuid.UUI
 
 func (r *CreditCardRepository) InsertCreditCard(ctx context.Context, card models.CreditCard) error {
 	_, err := r.db.Exec(ctx,
-		`INSERT INTO credit_cards (id, user_id, name, closing_day, due_day, limit_cents, created_at)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-		card.ID, card.UserID, card.Name, card.ClosingDay, card.DueDay, card.LimitCents, card.CreatedAt,
+		`INSERT INTO credit_cards (id, user_id, name, closing_day, due_day, limit_cents, created_at, last_four)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+		card.ID, card.UserID, card.Name, card.ClosingDay, card.DueDay, card.LimitCents, card.CreatedAt, card.LastFour,
 	)
 	if err != nil {
 		return fmt.Errorf("insert credit card: %w", err)
@@ -101,10 +101,10 @@ func (r *CreditCardRepository) InsertCreditCard(ctx context.Context, card models
 func (r *CreditCardRepository) UpdateCreditCard(ctx context.Context, card models.CreditCard) (models.CreditCard, error) {
 	row := r.db.QueryRow(ctx,
 		`UPDATE credit_cards
-		 SET name = $3, closing_day = $4, due_day = $5, limit_cents = $6, updated_at = $7
+		 SET name = $3, closing_day = $4, due_day = $5, limit_cents = $6, updated_at = $7, last_four = $8
 		 WHERE id = $1 AND user_id = $2
 		 RETURNING `+creditCardColumns,
-		card.ID, card.UserID, card.Name, card.ClosingDay, card.DueDay, card.LimitCents, card.UpdatedAt,
+		card.ID, card.UserID, card.Name, card.ClosingDay, card.DueDay, card.LimitCents, card.UpdatedAt, card.LastFour,
 	)
 	updated, err := scanCreditCard(row)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -130,16 +130,19 @@ func (r *CreditCardRepository) DeleteCreditCard(ctx context.Context, id, userID 
 	return nil
 }
 
+// invoiceSignedCents é o valor da parcela com sinal: estornos (type refund) reduzem a fatura.
+const invoiceSignedCents = `CASE WHEN t.type = 'refund' THEN -i.amount_cents ELSE i.amount_cents END`
+
 // CardSummaryTotals agrega por cartão com parcelas: a fatura do mês (month, YYYY-MM) e o limite usado,
 // que soma as parcelas não pagas de faturas a partir do mês atual (today, YYYY-MM). Parcelas de meses passados
 // não pagas não entram no limite. Cartões sem parcelas nessas condições não aparecem no resultado.
 func (r *CreditCardRepository) CardSummaryTotals(ctx context.Context, userID uuid.UUID, month, today string) ([]CardTotals, error) {
 	rows, err := r.db.Query(ctx,
 		`SELECT t.credit_card_id,
-			COALESCE(SUM(i.amount_cents) FILTER (WHERE i.invoice_month = $2), 0)::bigint,
-			COALESCE(SUM(i.amount_cents) FILTER (WHERE i.invoice_month = $2 AND i.paid_date IS NOT NULL), 0)::bigint,
+			COALESCE(SUM(`+invoiceSignedCents+`) FILTER (WHERE i.invoice_month = $2), 0)::bigint,
+			COALESCE(SUM(`+invoiceSignedCents+`) FILTER (WHERE i.invoice_month = $2 AND i.paid_date IS NOT NULL), 0)::bigint,
 			COUNT(*) FILTER (WHERE i.invoice_month = $2),
-			COALESCE(SUM(i.amount_cents) FILTER (WHERE i.paid_date IS NULL AND i.invoice_month >= $3), 0)::bigint
+			COALESCE(SUM(`+invoiceSignedCents+`) FILTER (WHERE i.paid_date IS NULL AND i.invoice_month >= $3), 0)::bigint
 		 FROM installments i
 		 JOIN transactions t ON t.id = i.transaction_id
 		 WHERE i.user_id = $1 AND t.credit_card_id IS NOT NULL
@@ -173,8 +176,8 @@ func (r *CreditCardRepository) InvoiceTotals(ctx context.Context, userID, cardID
 	var totals InvoiceTotals
 	var count int64
 	err := r.db.QueryRow(ctx,
-		`SELECT COALESCE(SUM(i.amount_cents), 0)::bigint,
-			COALESCE(SUM(i.amount_cents) FILTER (WHERE i.paid_date IS NOT NULL), 0)::bigint,
+		`SELECT COALESCE(SUM(`+invoiceSignedCents+`), 0)::bigint,
+			COALESCE(SUM(`+invoiceSignedCents+`) FILTER (WHERE i.paid_date IS NOT NULL), 0)::bigint,
 			COUNT(*),
 			MAX(i.paid_date)
 		 FROM installments i
@@ -192,7 +195,7 @@ func (r *CreditCardRepository) InvoiceTotals(ctx context.Context, userID, cardID
 // InvoiceItems devolve uma página das parcelas da fatura, na ordem da compra e do número da parcela.
 func (r *CreditCardRepository) InvoiceItems(ctx context.Context, userID, cardID uuid.UUID, month string, limit, offset int) ([]models.CreditCardInvoiceItem, error) {
 	rows, err := r.db.Query(ctx,
-		`SELECT t.id, t.description, t.category_id, i.number, t.installment_count, i.amount_cents, i.paid_date, t.transaction_date
+		`SELECT t.id, t.description, t.type, t.category_id, i.number, t.installment_count, i.amount_cents, i.paid_date, t.transaction_date
 		 FROM installments i
 		 JOIN transactions t ON t.id = i.transaction_id
 		 WHERE i.user_id = $1 AND t.credit_card_id = $2 AND i.invoice_month = $3
@@ -208,7 +211,7 @@ func (r *CreditCardRepository) InvoiceItems(ctx context.Context, userID, cardID 
 	items := make([]models.CreditCardInvoiceItem, 0, limit)
 	for rows.Next() {
 		var it models.CreditCardInvoiceItem
-		if err := rows.Scan(&it.TransactionID, &it.Description, &it.CategoryID, &it.Number, &it.InstallmentCount,
+		if err := rows.Scan(&it.TransactionID, &it.Description, &it.Type, &it.CategoryID, &it.Number, &it.InstallmentCount,
 			&it.AmountCents, &it.PaidDate, &it.PurchaseDate); err != nil {
 			return nil, fmt.Errorf("scan invoice item: %w", err)
 		}
@@ -240,7 +243,7 @@ type rowScanner interface {
 
 func scanCreditCard(row rowScanner) (models.CreditCard, error) {
 	var c models.CreditCard
-	if err := row.Scan(&c.ID, &c.UserID, &c.Name, &c.ClosingDay, &c.DueDay, &c.LimitCents, &c.CreatedAt, &c.UpdatedAt); err != nil {
+	if err := row.Scan(&c.ID, &c.UserID, &c.Name, &c.ClosingDay, &c.DueDay, &c.LimitCents, &c.CreatedAt, &c.UpdatedAt, &c.LastFour); err != nil {
 		return models.CreditCard{}, err
 	}
 	return c, nil

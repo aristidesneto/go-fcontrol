@@ -1485,6 +1485,11 @@ components:
           type: string
           maxLength: 60
           description: Nome do cartão, sem espaços no início e no fim
+        last_four:
+          type: string
+          pattern: "^[0-9]{4}$"
+          nullable: true
+          description: Últimos 4 dígitos do cartão. Usado só para diferenciar cartões com o mesmo nome; não afeta fatura, limite nem vencimento. `null` quando não informado.
         closing_day:
           type: integer
           minimum: 1
@@ -1539,6 +1544,10 @@ components:
           format: uuid
         name:
           type: string
+        last_four:
+          type: string
+          nullable: true
+          description: Últimos 4 dígitos do cartão (mesmo valor do cadastro).
         closing_day:
           type: integer
         due_day:

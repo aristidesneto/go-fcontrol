@@ -10,10 +10,19 @@ import (
 	"github.com/google/uuid"
 )
 
+func withLastFour(in models.CreditCardInput, v *string) models.CreditCardInput {
+	in.LastFour = v
+	return in
+}
+
 func TestValidateCreditCardInput(t *testing.T) {
 	userID := uuid.New()
 	negative := int64(-1)
 	zero := int64(0)
+	fourDigits := "1234"
+	threeDigits := "123"
+	fiveDigits := "12345"
+	withLetter := "12a4"
 
 	valid := models.CreditCardInput{UserID: userID, Name: "Nubank", ClosingDay: 3, DueDay: 10}
 
@@ -30,6 +39,11 @@ func TestValidateCreditCardInput(t *testing.T) {
 		{name: "fechamento zero", input: models.CreditCardInput{UserID: userID, Name: "X", ClosingDay: 0, DueDay: 10}, fields: []string{"closing_day"}},
 		{name: "vencimento 32", input: models.CreditCardInput{UserID: userID, Name: "X", ClosingDay: 3, DueDay: 32}, fields: []string{"due_day"}},
 		{name: "limite negativo", input: withLimit(valid, &negative), fields: []string{"limit_cents"}},
+		{name: "últimos 4 dígitos válidos", input: withLastFour(valid, &fourDigits)},
+		{name: "últimos 4 dígitos ausentes", input: valid},
+		{name: "últimos 4 dígitos com 3 caracteres", input: withLastFour(valid, &threeDigits), fields: []string{"last_four"}},
+		{name: "últimos 4 dígitos com 5 caracteres", input: withLastFour(valid, &fiveDigits), fields: []string{"last_four"}},
+		{name: "últimos 4 dígitos com letra", input: withLastFour(valid, &withLetter), fields: []string{"last_four"}},
 		{name: "sem usuário", input: models.CreditCardInput{Name: "X", ClosingDay: 3, DueDay: 10}, fields: []string{"user_id"}},
 		{name: "todos os campos inválidos", input: models.CreditCardInput{}, fields: []string{"user_id", "name", "closing_day", "due_day"}},
 	}
