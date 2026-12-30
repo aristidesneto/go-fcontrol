@@ -9,11 +9,15 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // maxTransactionsPerList limita a listagem; o filtro de mês já restringe o volume.
 const maxTransactionsPerList = 500
+
+// ErrRefundExceedsAmount indica que a soma dos estornos passaria do valor da compra.
+var ErrRefundExceedsAmount = errors.New("repositories: refunds exceed transaction amount")
 
 // TransactionQuery são os filtros da listagem. CategoryID nil, Type vazio e Name vazio significam sem filtro.
 // Month é YYYY-MM e [Start, End) é o intervalo desse mês no fuso financeiro.
@@ -35,7 +39,7 @@ func NewTransactionRepository(db *pgxpool.Pool) *TransactionRepository {
 	return &TransactionRepository{db: db}
 }
 
-const transactionColumns = `t.id, t.user_id, t.category_id, t.credit_card_id, t.type, t.payment_method, t.amount_cents, t.description, COALESCE(t.notes, ''), t.transaction_date, t.installment_count, t.is_recurring, t.recurrence_end, t.recurrence_id, t.created_at, t.updated_at`
+const transactionColumns = `t.id, t.user_id, t.category_id, t.credit_card_id, t.type, t.payment_method, t.amount_cents, t.description, COALESCE(t.notes, ''), t.transaction_date, t.installment_count, t.is_recurring, t.recurrence_end, t.recurrence_id, t.created_at, t.updated_at, t.refund_of_id, (SELECT COALESCE(SUM(r.amount_cents), 0) FROM transactions r WHERE r.refund_of_id = t.id AND r.user_id = t.user_id)`
 
 // listTransactionsSQL aplica a regra de fatura: parcelado vale pela fatura da parcela ou pelo vencimento da parcela;
 // lançamento único com cartão vale pela fatura; os demais valem pela data do lançamento.
@@ -44,7 +48,7 @@ SELECT ` + transactionColumns + `
 FROM transactions t
 WHERE t.user_id = $1
   AND ($2::uuid IS NULL OR t.category_id = $2)
-  AND ($3::text = '' OR t.type = $3)
+  AND ($3::text = '' OR t.type = $3 OR ($3 = 'expense' AND t.type = 'refund'))
   AND ($4::text = '' OR t.description ILIKE '%' || $4 || '%')
   AND (
     EXISTS (SELECT 1 FROM installments i WHERE i.transaction_id = t.id AND i.invoice_month = $5)
@@ -59,8 +63,8 @@ ORDER BY t.transaction_date DESC
 LIMIT $8`
 
 const insertTransactionSQL = `
-INSERT INTO transactions (id, user_id, category_id, credit_card_id, type, payment_method, amount_cents, description, notes, transaction_date, installment_count, is_recurring, recurrence_end, recurrence_id, created_at, updated_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`
+INSERT INTO transactions (id, user_id, category_id, credit_card_id, type, payment_method, amount_cents, description, notes, transaction_date, installment_count, is_recurring, recurrence_end, recurrence_id, created_at, updated_at, refund_of_id)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`
 
 const updateTransactionSQL = `
 UPDATE transactions
@@ -154,6 +158,49 @@ func (r *TransactionRepository) CreateTransactions(ctx context.Context, ts []mod
 	return nil
 }
 
+// CreateRefund grava o estorno ligado à compra original e suas parcelas. A compra é travada antes da soma dos
+// estornos, para que estornos concorrentes não ultrapassem o valor dela.
+// Retorna ErrNotFound quando a compra não existe ou é de outro usuário, e ErrRefundExceedsAmount quando
+// o estorno passaria do valor da compra.
+func (r *TransactionRepository) CreateRefund(ctx context.Context, originalID, userID uuid.UUID, refund models.Transaction) error {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin create refund: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	var amount int64
+	err = tx.QueryRow(ctx,
+		`SELECT amount_cents FROM transactions WHERE id = $1 AND user_id = $2 FOR UPDATE`,
+		originalID, userID,
+	).Scan(&amount)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("lock original transaction: %w", err)
+	}
+
+	refunded, err := refundedCents(ctx, tx, originalID, userID)
+	if err != nil {
+		return err
+	}
+	if refunded+refund.AmountCents > amount {
+		return ErrRefundExceedsAmount
+	}
+
+	if _, err := tx.Exec(ctx, insertTransactionSQL, transactionArgs(refund)...); err != nil {
+		return fmt.Errorf("insert refund: %w", err)
+	}
+	if err := insertInstallments(ctx, tx, refund); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit create refund: %w", err)
+	}
+	return nil
+}
+
 // DeleteRecurrence remove ocorrências da série. Com from, remove as de transaction_date >= from;
 // com from nil, remove a série inteira, passado e futuro.
 func (r *TransactionRepository) DeleteRecurrence(ctx context.Context, recurrenceID, userID uuid.UUID, from *time.Time) error {
@@ -188,6 +235,14 @@ func (r *TransactionRepository) ReplaceTransaction(ctx context.Context, t models
 		return ErrNotFound
 	}
 
+	refunded, err := refundedCents(ctx, tx, t.ID, t.UserID)
+	if err != nil {
+		return err
+	}
+	if refunded > t.AmountCents {
+		return ErrRefundExceedsAmount
+	}
+
 	if _, err := tx.Exec(ctx, `DELETE FROM installments WHERE transaction_id = $1`, t.ID); err != nil {
 		return fmt.Errorf("delete installments: %w", err)
 	}
@@ -201,10 +256,14 @@ func (r *TransactionRepository) ReplaceTransaction(ctx context.Context, t models
 }
 
 // DeleteTransaction remove o lançamento; as parcelas saem por cascata.
-// Retorna ErrNotFound quando não existe ou é de outro usuário.
+// Retorna ErrNotFound quando não existe ou é de outro usuário, e ErrInUse quando há estornos ligados a ele.
 func (r *TransactionRepository) DeleteTransaction(ctx context.Context, id, userID uuid.UUID) error {
 	tag, err := r.db.Exec(ctx, `DELETE FROM transactions WHERE id = $1 AND user_id = $2`, id, userID)
 	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == pgForeignKeyViolation {
+			return ErrInUse
+		}
 		return fmt.Errorf("delete transaction: %w", err)
 	}
 	if tag.RowsAffected() == 0 {
@@ -287,7 +346,7 @@ func transactionArgs(t models.Transaction) []any {
 	return []any{
 		t.ID, t.UserID, t.CategoryID, t.CreditCardID, string(t.Type), string(t.PaymentMethod),
 		t.AmountCents, t.Description, t.Notes, t.TransactionDate, t.InstallmentCount,
-		t.IsRecurring, t.RecurrenceEnd, t.RecurrenceID, t.CreatedAt, t.UpdatedAt,
+		t.IsRecurring, t.RecurrenceEnd, t.RecurrenceID, t.CreatedAt, t.UpdatedAt, t.RefundOfID,
 	}
 }
 
@@ -296,11 +355,23 @@ func scanTransaction(row rowScanner) (models.Transaction, error) {
 	if err := row.Scan(
 		&t.ID, &t.UserID, &t.CategoryID, &t.CreditCardID, &t.Type, &t.PaymentMethod,
 		&t.AmountCents, &t.Description, &t.Notes, &t.TransactionDate,
-		&t.InstallmentCount, &t.IsRecurring, &t.RecurrenceEnd, &t.RecurrenceID, &t.CreatedAt, &t.UpdatedAt,
+		&t.InstallmentCount, &t.IsRecurring, &t.RecurrenceEnd, &t.RecurrenceID, &t.CreatedAt, &t.UpdatedAt, &t.RefundOfID, &t.RefundedCents,
 	); err != nil {
 		return models.Transaction{}, err
 	}
 	return t, nil
+}
+
+// refundedCents soma os estornos já gravados de uma compra.
+func refundedCents(ctx context.Context, tx pgx.Tx, originalID, userID uuid.UUID) (int64, error) {
+	var sum int64
+	if err := tx.QueryRow(ctx,
+		`SELECT COALESCE(SUM(amount_cents), 0)::bigint FROM transactions WHERE refund_of_id = $1 AND user_id = $2`,
+		originalID, userID,
+	).Scan(&sum); err != nil {
+		return 0, fmt.Errorf("sum refunds: %w", err)
+	}
+	return sum, nil
 }
 
 func nullIfEmpty(s string) *string {

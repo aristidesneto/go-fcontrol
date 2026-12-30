@@ -134,6 +134,9 @@ func TestInvoiceStatus(t *testing.T) {
 		{"nada pago", 2, 100, 0, invoiceStatusUnpaid},
 		{"pago parcial", 2, 100, 40, invoiceStatusPartial},
 		{"tudo pago", 2, 100, 100, invoiceStatusPaid},
+		{"só estorno, não pago", 1, -8000, 0, invoiceStatusUnpaid},
+		{"só estorno, pago", 1, -8000, -8000, invoiceStatusPaid},
+		{"compra e estorno se anulam", 2, 0, 0, invoiceStatusPaid},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

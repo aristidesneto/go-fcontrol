@@ -126,6 +126,39 @@ func (tc *TransactionController) UpdateTransaction(c *gin.Context) {
 	})
 }
 
+// maxRefundBodyBytes limita o corpo do POST de estorno.
+const maxRefundBodyBytes = 4096
+
+// RefundTransaction registra um estorno da despesa do path. O estorno é um lançamento próprio, com categoria,
+// cartão e forma de pagamento herdados da compra.
+func (tc *TransactionController) RefundTransaction(c *gin.Context) {
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
+	defer cancel()
+
+	userID, ok := middlewares.CurrentUserID(c)
+	if !ok {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "Unauthorized"})
+		return
+	}
+
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxRefundBodyBytes)
+	var input models.RefundInput
+	if err := c.ShouldBindJSON(&input); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request body"})
+		return
+	}
+
+	refund, err := tc.service.RefundTransaction(ctx, userID, c.Param("id"), input)
+	if err != nil {
+		transactionError(c, err)
+		return
+	}
+	c.JSON(http.StatusCreated, gin.H{
+		"message": "Refund created",
+		"data":    refund,
+	})
+}
+
 // maxInstallmentPaymentBodyBytes limita o corpo do PATCH de pagamento de parcela.
 const maxInstallmentPaymentBodyBytes = 1024
 
@@ -197,6 +230,8 @@ func transactionError(c *gin.Context, err error) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "Installment not found"})
 	case errors.Is(err, services.ErrTransactionNotFound):
 		c.JSON(http.StatusNotFound, gin.H{"error": "Transaction not found"})
+	case errors.Is(err, services.ErrTransactionInUse):
+		c.JSON(http.StatusConflict, gin.H{"error": "Transaction has refunds and cannot be deleted"})
 	default:
 		slog.Error("Transaction request failed", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Internal server error"})

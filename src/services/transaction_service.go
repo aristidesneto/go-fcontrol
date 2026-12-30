@@ -20,6 +20,7 @@ var (
 	ErrInvalidID           = errors.New("invalid id")
 	ErrTransactionNotFound = errors.New("transaction not found")
 	ErrInstallmentNotFound = errors.New("installment not found")
+	ErrTransactionInUse    = errors.New("transaction has refunds")
 )
 
 type FieldError struct {
@@ -48,6 +49,7 @@ type transactionStore interface {
 	ListTransactions(ctx context.Context, q repositories.TransactionQuery) ([]models.Transaction, error)
 	FindTransactionByID(ctx context.Context, id, userID uuid.UUID) (models.Transaction, error)
 	CreateTransactions(ctx context.Context, ts []models.Transaction) error
+	CreateRefund(ctx context.Context, originalID, userID uuid.UUID, refund models.Transaction) error
 	ReconcileCreditCardImport(ctx context.Context, userID, cardID uuid.UUID, dryRun bool, lookups []models.CreditCardImportLookup, resolve func([][]models.CreditCardImportMatch) ([]models.CreditCardImportWrite, error)) error
 	ReplaceTransaction(ctx context.Context, t models.Transaction) error
 	SetInstallmentPaid(ctx context.Context, transactionID, userID uuid.UUID, number int, paid *time.Time) error
@@ -219,14 +221,25 @@ func (s *TransactionService) UpdateTransaction(ctx context.Context, userID uuid.
 		return models.Transaction{}, mapTransactionNotFound(err)
 	}
 
+	if existing.RefundOfID != nil {
+		return models.Transaction{}, &ValidationError{Fields: []FieldError{{Field: "id", Message: "refunds cannot be edited"}}}
+	}
+	if in.Type != existing.Type {
+		return models.Transaction{}, &ValidationError{Fields: []FieldError{{Field: "type", Message: "type cannot be changed on update"}}}
+	}
+
 	if in.IsRecurring != existing.IsRecurring {
 		return models.Transaction{}, &ValidationError{Fields: []FieldError{{Field: "is_recurring", Message: "is_recurring cannot be changed on update"}}}
+	}
+	if existing.RefundedCents > 0 && in.AmountCents != existing.AmountCents {
+		return models.Transaction{}, &ValidationError{Fields: []FieldError{{Field: "amount_cents", Message: "amount cannot be changed while the transaction has refunds"}}}
 	}
 
 	t := newTransaction(userID, in)
 	t.ID = oid
 	t.CreatedAt = existing.CreatedAt
 	t.RecurrenceID = existing.RecurrenceID
+	t.RefundedCents = existing.RefundedCents
 	now := time.Now().UTC()
 	t.UpdatedAt = &now
 
@@ -234,9 +247,54 @@ func (s *TransactionService) UpdateTransaction(ctx context.Context, userID uuid.
 		return models.Transaction{}, err
 	}
 	if err := s.transactions.ReplaceTransaction(ctx, t); err != nil {
-		return models.Transaction{}, mapTransactionNotFound(err)
+		return models.Transaction{}, mapRefundLimit(mapTransactionNotFound(err))
 	}
 	return t, nil
+}
+
+// RefundTransaction registra um estorno da despesa id. O estorno é um lançamento próprio, ligado à compra
+// por refund_of_id: a compra e as faturas anteriores não mudam. Categoria, cartão e forma de pagamento vêm da compra.
+func (s *TransactionService) RefundTransaction(ctx context.Context, userID uuid.UUID, id string, in models.RefundInput) (models.Transaction, error) {
+	oid, err := parseID("id", id)
+	if err != nil {
+		return models.Transaction{}, err
+	}
+
+	original, err := s.transactions.FindTransactionByID(ctx, oid, userID)
+	if err != nil {
+		return models.Transaction{}, mapTransactionNotFound(err)
+	}
+	if original.Type != models.ExpenseTransaction || original.RefundOfID != nil {
+		return models.Transaction{}, &ValidationError{Fields: []FieldError{{Field: "type", Message: "only expense transactions can be refunded"}}}
+	}
+	if original.IsRecurring || original.RecurrenceID != nil {
+		return models.Transaction{}, &ValidationError{Fields: []FieldError{{Field: "is_recurring", Message: "recurring transactions cannot be refunded"}}}
+	}
+
+	refund := models.Transaction{
+		ID:               uuid.New(),
+		UserID:           userID,
+		CategoryID:       original.CategoryID,
+		CreditCardID:     original.CreditCardID,
+		InvoiceMonth:     in.InvoiceMonth,
+		Type:             models.RefundTransaction,
+		PaymentMethod:    original.PaymentMethod,
+		AmountCents:      in.AmountCents,
+		Description:      strings.TrimSpace(in.Description),
+		Notes:            in.Notes,
+		TransactionDate:  in.TransactionDate,
+		DueDate:          in.DueDate,
+		InstallmentCount: in.InstallmentCount,
+		RefundOfID:       &oid,
+		CreatedAt:        time.Now().UTC(),
+	}
+	if err := s.prepare(ctx, &refund, nil); err != nil {
+		return models.Transaction{}, err
+	}
+	if err := s.transactions.CreateRefund(ctx, oid, userID, refund); err != nil {
+		return models.Transaction{}, mapRefundLimit(mapTransactionNotFound(err))
+	}
+	return refund, nil
 }
 
 // SetInstallmentPaid define ou remove (paid nulo) o pagamento de uma parcela. Com cartão, o pagamento vale
@@ -297,7 +355,7 @@ func (s *TransactionService) DeleteTransaction(ctx context.Context, userID uuid.
 		return err
 	}
 	if scope == DeleteOne {
-		return mapTransactionNotFound(s.transactions.DeleteTransaction(ctx, oid, userID))
+		return mapTransactionDelete(s.transactions.DeleteTransaction(ctx, oid, userID))
 	}
 	if scope != DeleteFuture && scope != DeleteAll {
 		return &ValidationError{Fields: []FieldError{{Field: "scope", Message: "scope must be one, future or all"}}}
@@ -362,7 +420,10 @@ func (s *TransactionService) validateTransaction(ctx context.Context, t models.T
 		fields = append(fields, FieldError{Field: field, Message: message})
 	}
 
-	if t.Type != models.IncomeTransaction && t.Type != models.ExpenseTransaction {
+	switch {
+	case t.Type == models.RefundTransaction && t.RefundOfID == nil:
+		add("type", "type refund is only allowed through POST /transaction/:id/refunds")
+	case t.Type != models.IncomeTransaction && t.Type != models.ExpenseTransaction && t.Type != models.RefundTransaction:
 		add("type", "type must be income or expense")
 	}
 	if t.AmountCents <= 0 {
@@ -403,7 +464,7 @@ func (s *TransactionService) validateTransaction(ctx context.Context, t models.T
 			add("category_id", "category not found")
 		case err != nil:
 			return err
-		case category.Type != string(t.Type):
+		case category.Type != categoryType(t.Type):
 			add("category_id", "category type does not match transaction type")
 		}
 	}
@@ -425,6 +486,14 @@ func (s *TransactionService) validateTransaction(ctx context.Context, t models.T
 		return &ValidationError{Fields: fields}
 	}
 	return nil
+}
+
+// categoryType é o tipo de categoria aceito pelo lançamento: estorno usa categoria de despesa.
+func categoryType(t models.TransactionType) string {
+	if t == models.RefundTransaction {
+		return string(models.ExpenseTransaction)
+	}
+	return string(t)
 }
 
 // cardInvoice é a fatura do lançamento com cartão: cartão e mês de vencimento da 1ª parcela.
@@ -563,6 +632,22 @@ func parseID(field, value string) (uuid.UUID, error) {
 func mapTransactionNotFound(err error) error {
 	if errors.Is(err, repositories.ErrNotFound) {
 		return ErrTransactionNotFound
+	}
+	return err
+}
+
+// mapTransactionDelete traduz a exclusão de compra com estornos para ErrTransactionInUse.
+func mapTransactionDelete(err error) error {
+	if errors.Is(err, repositories.ErrInUse) {
+		return ErrTransactionInUse
+	}
+	return mapTransactionNotFound(err)
+}
+
+// mapRefundLimit traduz estorno acima do valor da compra para erro de campo.
+func mapRefundLimit(err error) error {
+	if errors.Is(err, repositories.ErrRefundExceedsAmount) {
+		return &ValidationError{Fields: []FieldError{{Field: "amount_cents", Message: "refunds cannot exceed the transaction amount"}}}
 	}
 	return err
 }

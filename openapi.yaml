@@ -326,6 +326,51 @@ paths:
         "500":
           $ref: "#/components/responses/InternalError"
 
+  /transaction/{id}/refunds:
+    parameters:
+      - $ref: "#/components/parameters/TransactionId"
+    post:
+      tags: [Transaction]
+      summary: Registra estorno de uma despesa
+      description: |
+        Cria um lançamento de estorno (`type: refund`) ligado à despesa `id` por `refund_of_id`.
+        A despesa original e as faturas anteriores não mudam.
+        Categoria, cartão e forma de pagamento são herdados da despesa; o corpo não os aceita.
+        `amount_cents` é positivo: o sinal negativo é aplicado nos totais do dashboard e da fatura do cartão.
+        Parcelado: `installment_count` gera parcelas como num lançamento comum, todas subtraindo do total.
+        Com cartão, `invoice_month` define a fatura do estorno; omitido, a fatura é a da `transaction_date`.
+        A soma dos estornos da despesa não pode passar de `amount_cents` dela (`422`, campo `amount_cents`).
+        Não é possível estornar um estorno, uma receita nem uma despesa recorrente (`422`).
+        Retorna `404` quando a despesa não existe ou pertence a outro usuário.
+      operationId: refundTransaction
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RefundInput"
+      responses:
+        "201":
+          description: Estorno criado
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message:
+                    type: string
+                    example: Refund created
+                  data:
+                    $ref: "#/components/schemas/Transaction"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
   /transaction/{id}:
     parameters:
       - $ref: "#/components/parameters/TransactionId"
@@ -362,6 +407,8 @@ paths:
         (ver `POST /transaction`).
         Envie `invoice_month` para manter uma fatura retroativa; omitido, a fatura é recalculada pela data da compra.
         `is_recurring` não pode ser alterado em um lançamento existente (`422`). A edição altera só esta linha: não regenera a série.
+        `type` não pode ser alterado (`422`, campo `type`); antes era permitido trocar despesa por receita. Estorno (`type: refund`) não é editável (`422`, campo `id`).
+        Com estornos (`refunded_cents > 0`), `amount_cents` não pode ser alterado (`422`, campo `amount_cents`); remova os estornos antes.
         O `paid_date` de cada parcela é preservado pelo número da parcela, mesmo quando a quantidade de parcelas muda.
       operationId: updateTransaction
       requestBody:
@@ -398,6 +445,7 @@ paths:
         Remove o lançamento. Em lançamento recorrente, `scope` escolhe quais ocorrências da série saem.
         `one` remove só este; `future` remove este e as de data igual ou posterior; `all` remove a série inteira.
         `scope` em lançamento sem recorrência retorna `422`, assim como um valor fora de `one|future|all`.
+        Despesa com estornos não pode ser removida (`409`, `Transaction has refunds and cannot be deleted`); remova os estornos antes.
       parameters:
         - name: scope
           in: query
@@ -410,6 +458,16 @@ paths:
       responses:
         "204":
           description: Removido (sem corpo)
+        "409":
+          description: Despesa com estornos vinculados; não removida
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
+                    example: Transaction has refunds and cannot be deleted
         "400":
           $ref: "#/components/responses/BadRequest"
         "404":
@@ -596,10 +654,10 @@ paths:
         Uma linha por cartão do usuário (até 100), com a fatura do mês e o limite usado.
 
         - `invoice_month`: mês de vencimento da fatura (`YYYY-MM`). Padrão: mês atual em America/Sao_Paulo.
-        - `invoice_status`: `empty` (sem parcelas), `unpaid` (nenhuma parcela paga), `partial` ou `paid`.
+        - `invoice_status`: `empty` (sem parcelas), `unpaid` (nenhuma parcela paga e total diferente de zero), `partial` ou `paid` (paga o total; fatura só com estornos, total negativo, fica `unpaid` até ser marcada como paga).
         - `closing_date` e `due_date`: datas civis `YYYY-MM-DD`; dia inexistente no mês usa o último dia.
         - `best_purchase_day`: igual a `closing_day`. Gerado pelo servidor.
-        - `used_limit_cents`: soma de `amount_cents` das parcelas do cartão com `paid_date` nulo e `invoice_month` a partir do mês atual, sem teto superior. Parcelas de faturas passadas não pagas não entram; parcelas futuras já pagas também não.
+        - `used_limit_cents`: soma com sinal das parcelas do cartão com `paid_date` nulo e `invoice_month` a partir do mês atual, sem teto superior; estornos (`type: refund`) subtraem. Parcelas de faturas passadas não pagas não entram; parcelas futuras já pagas também não.
         - `available_limit_cents`: `limit_cents - used_limit_cents`. Pode ser negativo (limite estourado). `null` quando o cartão não tem limite.
       operationId: getCreditCardSummary
       parameters:
@@ -1167,15 +1225,17 @@ components:
               example: 900
     TransactionType:
       type: string
-      enum: [income, expense]
+      enum: [income, expense, refund]
       description: |
-        Receita (`income`) ou despesa (`expense`). O código também define `transfer`,
-        mas a validação atual aceita apenas `income` e `expense`.
+        Receita (`income`), despesa (`expense`) ou estorno (`refund`). `refund` só é criado por
+        `POST /transaction/{id}/refunds` e sempre vem com `refund_of_id`; é rejeitado em `POST` e `PUT` de lançamentos.
     TransactionTypeFilter:
       type: string
       enum: [income, expense, all]
       default: expense
-      description: Filtro de tipo na listagem. `all` remove o filtro de tipo.
+      description: |
+        Filtro de tipo na listagem. Padrão `expense`, que inclui os estornos (`type: refund`) ligados às despesas.
+        `income` não inclui estornos; `all` remove o filtro de tipo.
     PaymentMethod:
       type: string
       enum: [cash, bank_transfer, credit_card, debit_card, pix]
@@ -1293,6 +1353,16 @@ components:
               format: uuid
               nullable: true
               description: Série da recorrência, compartilhada pelas ocorrências criadas juntas; omitido sem recorrência. Gerado pelo servidor.
+            refund_of_id:
+              type: string
+              format: uuid
+              nullable: true
+              description: Despesa estornada; presente somente quando `type` é `refund`. Gerado pelo servidor.
+            refunded_cents:
+              type: integer
+              format: int64
+              minimum: 0
+              description: Soma dos estornos da despesa em centavos; `0` quando não há estorno e nos lançamentos que não são despesa. Gerado pelo servidor. Use para saber quanto ainda pode ser estornado (`amount_cents - refunded_cents`).
             installments:
               type: array
               items:
@@ -1365,6 +1435,39 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/Transaction"
+    RefundInput:
+      type: object
+      required: [amount_cents, transaction_date]
+      properties:
+        amount_cents:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Valor do estorno em centavos, positivo. A soma dos estornos da despesa não pode passar do valor dela.
+        description:
+          type: string
+        notes:
+          type: string
+        transaction_date:
+          type: string
+          format: date-time
+          description: Data do estorno (RFC 3339)
+        due_date:
+          type: string
+          format: date-time
+          description: Data civil de vencimento da 1ª parcela no fuso America/Sao_Paulo. Obrigatória sem cartão; com cartão, calculada pelo servidor.
+        invoice_month:
+          type: string
+          pattern: "^[0-9]{4}-(0[1-9]|1[0-2])$"
+          example: "2026-11"
+          description: Mês de vencimento da fatura do estorno (`YYYY-MM`). Só com despesa no cartão; omitido, usa a `transaction_date`.
+        installment_count:
+          type: integer
+          minimum: 0
+          maximum: 360
+          default: 1
+          description: Número de parcelas do estorno. Omitido, 0 ou 1 gera uma parcela.
+
     InstallmentPaymentInput:
       type: object
       properties:
@@ -1529,6 +1632,8 @@ components:
           format: uuid
         description:
           type: string
+        type:
+          $ref: "#/components/schemas/TransactionType"
         category_id:
           type: string
           format: uuid

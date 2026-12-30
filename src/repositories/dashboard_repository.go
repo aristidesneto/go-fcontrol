@@ -15,7 +15,8 @@ import (
 const dashboardPartsCTE = `
 WITH parts AS (
 	SELECT t.id AS transaction_id, t.category_id, t.type,
-	       i.amount_cents, i.due_date, i.paid_date,
+	       i.amount_cents, CASE WHEN t.type = 'refund' THEN -i.amount_cents ELSE i.amount_cents END AS signed_cents,
+	       i.due_date, i.paid_date,
 	       COALESCE(i.invoice_month::text, to_char(i.due_date, 'YYYY-MM')) AS month
 	FROM transactions t
 	JOIN installments i ON i.transaction_id = t.id
@@ -23,10 +24,10 @@ WITH parts AS (
 )`
 
 const dashboardMonthlySQL = dashboardPartsCTE + `
-SELECT month, type, SUM(amount_cents)::bigint
+SELECT month, CASE WHEN type = 'refund' THEN 'expense' ELSE type END, SUM(signed_cents)::bigint
 FROM parts
-WHERE month BETWEEN $2 AND $3 AND type IN ('income', 'expense')
-GROUP BY month, type`
+WHERE month BETWEEN $2 AND $3 AND type IN ('income', 'expense', 'refund')
+GROUP BY 1, 2`
 
 const dashboardDueSoonSQL = dashboardPartsCTE + `
 SELECT COUNT(*), COALESCE(SUM(amount_cents), 0)::bigint
@@ -47,19 +48,19 @@ ORDER BY p.due_date, p.transaction_id
 LIMIT $4`
 
 const dashboardExpensesByCategorySQL = dashboardPartsCTE + `
-SELECT p.category_id, c.name, c.color, SUM(p.amount_cents)::bigint
+SELECT p.category_id, c.name, c.color, SUM(p.signed_cents)::bigint
 FROM parts p
 JOIN categories c ON c.id = p.category_id
-WHERE p.month = $2 AND p.type = 'expense'
+WHERE p.month = $2 AND p.type IN ('expense', 'refund')
 GROUP BY p.category_id, c.name, c.color
-ORDER BY SUM(p.amount_cents) DESC, c.name`
+ORDER BY SUM(p.signed_cents) DESC, c.name`
 
 // dashboardRecentSQL usa o valor total do lançamento, igual a GET /transaction.
 const dashboardRecentSQL = dashboardPartsCTE + `
 SELECT t.id, t.transaction_date, t.description, c.name, t.type, t.amount_cents
 FROM transactions t
 JOIN categories c ON c.id = t.category_id
-WHERE t.user_id = $1 AND t.type IN ('income', 'expense')
+WHERE t.user_id = $1 AND t.type IN ('income', 'expense', 'refund')
   AND t.id IN (SELECT transaction_id FROM parts WHERE month = $2)
 ORDER BY t.transaction_date DESC, t.created_at DESC
 LIMIT $3`

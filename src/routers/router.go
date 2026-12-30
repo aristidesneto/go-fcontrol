@@ -33,6 +33,7 @@ func InitRouter(router *gin.Engine) error {
 		expense.POST("", transactionController.CreateTransaction)
 		expense.PUT("/:id", transactionController.UpdateTransaction)
 		expense.PATCH("/:id/installments/:number", transactionController.SetInstallmentPaid)
+		expense.POST("/:id/refunds", transactionController.RefundTransaction)
 		expense.DELETE("/:id", transactionController.DeleteTransaction)
 	}
 

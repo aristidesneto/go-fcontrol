@@ -12,6 +12,7 @@ const (
 	IncomeTransaction   TransactionType = "income"   // Receita
 	ExpenseTransaction  TransactionType = "expense"  // Despesa
 	TransferTransaction TransactionType = "transfer" // Transferência entre contas
+	RefundTransaction   TransactionType = "refund"   // Estorno de uma despesa; sempre ligado à compra original e somado com sinal negativo
 )
 
 type PaymentMethod string
@@ -58,6 +59,20 @@ type InstallmentPaymentInput struct {
 	PaidDate *time.Time `json:"paid_date"`
 }
 
+// RefundInput é o payload de POST /transaction/:id/refunds. Categoria, cartão e forma de pagamento
+// são herdados da compra original; o cliente não os envia.
+type RefundInput struct {
+	AmountCents     int64     `json:"amount_cents"`
+	Description     string    `json:"description"`
+	Notes           string    `json:"notes,omitempty"`
+	TransactionDate time.Time `json:"transaction_date"`
+	DueDate         time.Time `json:"due_date"`
+	// Mês de vencimento da fatura do estorno; só com compra no cartão.
+	InvoiceMonth string `json:"invoice_month,omitempty"`
+	// Omitido ou 0 é persistido como 1.
+	InstallmentCount int `json:"installment_count,omitempty"`
+}
+
 type Transaction struct {
 	ID         uuid.UUID `json:"id"`
 	UserID     uuid.UUID `json:"user_id"`
@@ -80,6 +95,10 @@ type Transaction struct {
 	RecurrenceEnd *time.Time `json:"recurrence_end,omitempty"`
 	// Série de recorrência: as ocorrências criadas juntas compartilham o mesmo recurrence_id; nulo sem recorrência
 	RecurrenceID *uuid.UUID `json:"recurrence_id,omitempty"`
+	// Compra estornada quando type é refund; nulo nos demais lançamentos
+	RefundOfID *uuid.UUID `json:"refund_of_id,omitempty"`
+	// Soma dos estornos da despesa em centavos; 0 nos demais lançamentos. Gerado pelo servidor.
+	RefundedCents int64 `json:"refunded_cents"`
 
 	// Número de parcelas, sempre pelo menos 1.
 	InstallmentCount int           `json:"installment_count"`
