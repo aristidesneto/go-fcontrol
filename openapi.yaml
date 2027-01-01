@@ -1106,7 +1106,7 @@ paths:
         "500":
           $ref: "#/components/responses/InternalError"
 
-  /user:
+  /user/register:
     post:
       tags: [User]
       summary: Cria usuário
@@ -1877,13 +1877,16 @@ components:
       properties:
         name:
           type: string
+          example: John Snow
         email:
           type: string
           format: email
+          example: john.snow@example.com
         password:
           type: string
           format: password
           writeOnly: true
+          example: mysecurepassword
     UserResponse:
       type: object
       description: Usuário exposto pela API. Nunca inclui a senha nem o hash.
@@ -1893,7 +1896,7 @@ components:
           format: uuid
         name:
           type: string
-          example: João Silva
+          example: John Snow
         email:
           type: string
           format: email

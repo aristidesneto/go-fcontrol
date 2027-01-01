@@ -50,7 +50,7 @@ func (cc *UserController) CreateUser(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusCreated, gin.H{
-		"message": "ok",
+		"message": "User created successfully",
 		"data":    res,
 	})
 }

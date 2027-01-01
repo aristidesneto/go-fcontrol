@@ -51,7 +51,7 @@ func InitRouter(router *gin.Engine) error {
 	userController := controllers.NewUserController(services.NewUserService(userRepo))
 	user := router.Group("/user")
 	{
-		user.POST("", userController.CreateUser)
+		user.POST("/register", userController.CreateUser)
 	}
 
 	// Auth
