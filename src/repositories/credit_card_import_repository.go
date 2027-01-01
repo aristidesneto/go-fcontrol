@@ -52,14 +52,14 @@ WHERE t.user_id = $1 AND t.credit_card_id = $2 AND (
     AND t.description = $6 AND t.amount_cents = $7 AND t.installment_count = $8
     AND t.type = 'expense' AND t.payment_method = 'credit_card'
     AND EXISTS (SELECT 1 FROM installments i WHERE i.transaction_id = t.id AND i.user_id = $1
-      AND i.number = $9 AND i.invoice_month = $10 AND i.amount_cents = $11)
+      AND i.number = $9 AND i.invoice_month = $10)
   )
 )
 ORDER BY t.id`
 		if !dryRun {
 			query += ` FOR SHARE OF t`
 		}
-		rows, err := tx.Query(ctx, query, userID, cardID, lookup.TransactionID, lookup.PurchaseID, want.TransactionDate.Format("2006-01-02"), want.Description, want.AmountCents, want.InstallmentCount, lookup.Installment, inst.InvoiceMonth, lookup.AmountCents)
+		rows, err := tx.Query(ctx, query, userID, cardID, lookup.TransactionID, lookup.PurchaseID, want.TransactionDate.Format("2006-01-02"), want.Description, want.AmountCents, want.InstallmentCount, lookup.Installment, inst.InvoiceMonth)
 		if err != nil {
 			return fmt.Errorf("buscar candidatas: %w", err)
 		}
@@ -103,7 +103,7 @@ ORDER BY t.id`
 		if err != nil {
 			return fmt.Errorf("buscar lançamentos candidatos: %w", err)
 		}
-		rows, err = tx.Query(ctx, `SELECT i.transaction_id, i.number, i.amount_cents, (i.due_date::timestamp + TIME '12:00:00') AT TIME ZONE 'UTC', COALESCE(i.invoice_month, ''), i.paid_date
+		rows, err = tx.Query(ctx, `SELECT i.transaction_id, i.number, i.amount_cents, (i.due_date::timestamp + TIME '12:00:00') AT TIME ZONE 'UTC', COALESCE(i.invoice_month, ''), i.paid_date, i.amount_imported
 FROM installments i JOIN transactions t ON t.id = i.transaction_id AND t.user_id = i.user_id
 WHERE i.user_id = $1 AND t.credit_card_id = $2 AND i.transaction_id = ANY($3::uuid[])
 ORDER BY i.transaction_id, i.number`, userID, cardID, keys)
@@ -113,7 +113,7 @@ ORDER BY i.transaction_id, i.number`, userID, cardID, keys)
 		for rows.Next() {
 			var id uuid.UUID
 			var inst models.Installment
-			if err := rows.Scan(&id, &inst.Number, &inst.AmountCents, &inst.DueDate, &inst.InvoiceMonth, &inst.PaidDate); err != nil {
+			if err := rows.Scan(&id, &inst.Number, &inst.AmountCents, &inst.DueDate, &inst.InvoiceMonth, &inst.PaidDate, &inst.Imported); err != nil {
 				rows.Close()
 				return fmt.Errorf("ler parcela: %w", err)
 			}
@@ -151,6 +151,13 @@ ORDER BY i.transaction_id, i.number`, userID, cardID, keys)
 			}
 			if err := insertInstallments(ctx, tx, write.Transaction); err != nil {
 				return err
+			}
+		}
+		if write.Update {
+			for _, inst := range write.Transaction.Installments {
+				if _, err := tx.Exec(ctx, `UPDATE installments SET amount_cents = $3, amount_imported = $4 WHERE transaction_id = $1 AND number = $2 AND user_id = $5 AND paid_date IS NULL`, write.Transaction.ID, inst.Number, inst.AmountCents, inst.Imported, userID); err != nil {
+					return fmt.Errorf("atualizar parcela %d: %w", inst.Number, err)
+				}
 			}
 		}
 		if write.Link {

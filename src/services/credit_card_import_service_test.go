@@ -66,6 +66,13 @@ func (s *importTestTransactions) ReconcileCreditCardImport(_ context.Context, us
 		if write.Create {
 			s.created = append(s.created, write.Transaction)
 		}
+		if write.Update {
+			for i := range s.created {
+				if s.created[i].ID == write.Transaction.ID {
+					s.created[i] = write.Transaction
+				}
+			}
+		}
 		if write.Link {
 			s.links[write.PurchaseID] = write.Transaction.ID
 		}
@@ -230,7 +237,6 @@ func TestCreditCardImportValidation(t *testing.T) {
 		{"total ausente", importTestHeader + "2026-11-26;loja;2;3;3,77;;2026-12\n", "2026-12", "lines[2].purchase_total_amount"},
 		{"total negativo", importTestHeader + "2026-11-26;loja;2;3;3,77;-11,31;2026-12\n", "2026-12", "lines[2].purchase_total_amount"},
 		{"total divergente único", importTestHeader + "2026-11-26;loja;1;1;3,77;3,78;2026-12\n", "2026-12", "lines[2]"},
-		{"parcela desigual divergente", importTestHeader + "2026-11-26;loja;2;3;3,34;10,00;2026-12\n", "2026-12", "lines[2]"},
 		{"referência divergente", importTestHeader + "2026-11-26;loja;1;1;3,77;;2027-01\n", "2026-12", "lines[2].purchase_reference"},
 		{"primeira fatura fora do intervalo", importTestHeader + "2026-11-26;loja;2;3;3;9;0001-01\n", "0001-01", "lines[2].installment"},
 		{"última fatura fora do intervalo", importTestHeader + "2026-11-26;loja;1;3;3;9;9999-12\n", "9999-12", "lines[2].installment"},
@@ -325,6 +331,78 @@ func TestCreditCardImportReconcilesAcrossMonths(t *testing.T) {
 	}
 }
 
+func requireInstallmentAmounts(t *testing.T, got []models.Installment, want []int64, imported []bool) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("parcelas = %d; esperadas %d", len(got), len(want))
+	}
+	for i := range want {
+		if got[i].AmountCents != want[i] || got[i].Imported != imported[i] {
+			t.Fatalf("parcela %d = %d centavos, importada=%v; esperada %d, importada=%v", i+1, got[i].AmountCents, got[i].Imported, want[i], imported[i])
+		}
+	}
+}
+
+func TestCreditCardImportKeepsBankInstallmentAmount(t *testing.T) {
+	f := newImportTestFixture()
+	got, err := f.run(importTestHeader+"2026-10-13;Loja;1;3;3,34;10,00;2026-11\n", "2026-11", false)
+	if err != nil || got.HasConflicts {
+		t.Fatalf("resultado = %+v, erro = %v", got, err)
+	}
+	requireInstallmentAmounts(t, f.transactions.created[0].Installments, []int64{334, 333, 333}, []bool{true, false, false})
+}
+
+func TestCreditCardImportRejectsPaidInstallmentWithOtherAmount(t *testing.T) {
+	f := newImportTestFixture()
+	header := strings.TrimSuffix(importTestHeader, "\n") + ";purchase_id;transaction_id\n"
+	if _, err := f.run(header+"2026-10-13;Loja;1;3;3,33;10,00;2026-11;;\n", "2026-11", false); err != nil {
+		t.Fatal(err)
+	}
+	id := f.transactions.created[0].ID
+	paid := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	f.transactions.created[0].Installments[1].PaidDate = &paid
+	csv := header + fmt.Sprintf("2026-10-13;Loja;2;3;3,34;10,00;2026-12;;%s\n", id)
+	preview, err := f.run(csv, "2026-12", true)
+	if err != nil || !preview.HasConflicts || preview.Lines[0].Status != "review" {
+		t.Fatalf("prévia = %+v, erro = %v", preview, err)
+	}
+	_, err = f.run(csv, "2026-12", false)
+	requireImportField(t, err, "lines[2]")
+	if f.transactions.calls != 1 {
+		t.Fatal("houve gravação apesar de conflito na parcela paga")
+	}
+	requireInstallmentAmounts(t, f.transactions.created[0].Installments, []int64{333, 333, 334}, []bool{true, false, false})
+}
+
+func TestCreditCardImportRejectsWhenNoFreeInstallmentAbsorbs(t *testing.T) {
+	f := newImportTestFixture()
+	header := strings.TrimSuffix(importTestHeader, "\n") + ";purchase_id;transaction_id\n"
+	if _, err := f.run(header+"2026-10-13;Loja;1;2;4,00;10,00;2026-11;;\n", "2026-11", false); err != nil {
+		t.Fatal(err)
+	}
+	id := f.transactions.created[0].ID
+	_, err := f.run(header+fmt.Sprintf("2026-10-13;Loja;2;2;5,50;10,00;2026-12;;%s\n", id), "2026-12", false)
+	requireImportField(t, err, "lines[2]")
+	if f.transactions.calls != 1 {
+		t.Fatal("houve gravação apesar de a diferença não ter parcela para absorver")
+	}
+}
+
+func TestCreditCardImportRejectsConflictingAmountsForSameInstallment(t *testing.T) {
+	f := newImportTestFixture()
+	header := strings.TrimSuffix(importTestHeader, "\n") + ";purchase_id\n"
+	csv := header + "2026-10-13;Loja;1;3;3,33;10,00;2026-11;compra-x\n" + "2026-10-13;Loja;1;3;3,34;10,00;2026-11;compra-x\n"
+	preview, err := f.run(csv, "2026-11", true)
+	if err != nil || !preview.HasConflicts || preview.Lines[1].Status != "review" {
+		t.Fatalf("prévia = %+v, erro = %v", preview, err)
+	}
+	_, err = f.run(csv, "2026-11", false)
+	requireImportField(t, err, "lines[3]")
+	if f.transactions.calls != 0 {
+		t.Fatal("houve gravação apesar de valores conflitantes para a mesma parcela")
+	}
+}
+
 func TestCreditCardImportMatchesActualInstallment(t *testing.T) {
 	f := newImportTestFixture()
 	header := strings.TrimSuffix(importTestHeader, "\n") + ";purchase_id;transaction_id\n"
@@ -347,9 +425,10 @@ func TestCreditCardImportMatchesActualInstallment(t *testing.T) {
 	}
 	bad := "2026-10-13;Loja;2;3;3,31;10,00;2026-12;externa;\n"
 	got, err = f.run(header+bad, "2026-12", true)
-	if err != nil || !got.HasConflicts || got.Lines[0].Status != "review" {
-		t.Fatalf("parcela divergente = %+v, erro = %v", got, err)
+	if err != nil || got.HasConflicts || got.Lines[0].Status != "existing" {
+		t.Fatalf("parcela ajustada pelo banco = %+v, erro = %v", got, err)
 	}
+	requireInstallmentAmounts(t, got.Transactions[0].Installments, []int64{333, 331, 336}, []bool{true, true, false})
 }
 
 func TestCreditCardImportDistinctAndAmbiguousRows(t *testing.T) {

@@ -410,6 +410,8 @@ paths:
         `type` não pode ser alterado (`422`, campo `type`); antes era permitido trocar despesa por receita. Estorno (`type: refund`) não é editável (`422`, campo `id`).
         Com estornos (`refunded_cents > 0`), `amount_cents` não pode ser alterado (`422`, campo `amount_cents`); remova os estornos antes.
         O `paid_date` de cada parcela é preservado pelo número da parcela, mesmo quando a quantidade de parcelas muda.
+        Parcelas pagas e valores de parcelas fixados por importação de fatura são mantidos quando `amount_cents` e
+        `installment_count` não mudam; caso contrário, o cronograma é refeito.
       operationId: updateTransaction
       requestBody:
         required: true
@@ -803,10 +805,12 @@ paths:
         candidata existente: escolha-a com `transaction_id` ou use `action=new` para outra compra.
 
         Para uma compra nova, o total em centavos é dividido pela quantidade de parcelas e o resto
-        fica na última; `amount` deve coincidir com a parcela gerada. Na parcela única, isso exige
-        que o total informado seja igual a `amount`. Uma compra existente pode ser conciliada quando
-        a parcela indicada tem o valor informado, mesmo que seu cronograma original seja diferente
-        do gerado atualmente. A fatura informada corresponde à parcela indicada no CSV; as demais
+        fica na última, exceto a parcela indicada no CSV: ela recebe `amount` como informado pelo banco
+        e fica marcada como importada. A diferença em relação ao valor gerado sai da última parcela em
+        aberto e não importada; a soma continua igual ao total. Na parcela única, `amount` deve ser igual
+        ao total. Se não houver parcela em aberto e não importada para absorver a diferença, a linha
+        vira `review`. Em compra existente, a parcela indicada recebe `amount` desde que não esteja paga;
+        parcela paga com valor diferente vira `review`. A fatura informada corresponde à parcela indicada no CSV; as demais
         parcelas são distribuídas nos meses respectivos. O cronograma deve caber nos anos 0001 a 9999.
         Todas as parcelas de uma compra nova, inclusive as anteriores e as de faturas já pagas,
         começam em aberto: importar não registra pagamento. Para pagá-las ou desmarcá-las, use o
@@ -826,9 +830,9 @@ paths:
         com a coluna `transaction_id` preenchida com o UUID escolhido, ou com `action=new` se for
         uma compra realmente distinta. Sem candidata, a compra nova é importada normalmente.
         Linhas idênticas sem identidades distintas não são presumidas como uma única compra;
-        ambiguidades no mesmo lote também exigem escolha explícita. Uma divergência entre `amount`
-        e o cronograma gerado para uma compra nova aparece como `review` na prévia e impede a
-        confirmação. Em migração de um CSV de sete colunas, acrescente as
+        ambiguidades no mesmo lote também exigem escolha explícita. Parcela paga com `amount` diferente,
+        a mesma parcela com valores diferentes no mesmo arquivo, ou falta de parcela em aberto para absorver
+        a diferença aparecem como `review` na prévia e impedem a confirmação. Em migração de um CSV de sete colunas, acrescente as
         colunas opcionais em ordem, preservando vazias as que não forem usadas. Por exemplo,
         para confirmar a candidata exibida na prévia, reenvie a linha com este formato:
 
@@ -848,8 +852,9 @@ paths:
         Com `dry_run=false`, confirma-se o lote inteiro em uma transação. A conciliação é
         revalidada sob bloqueio por usuário e cartão antes da gravação. Linhas `review` sem escolha,
         identidades incompatíveis ou outras falhas de validação retornam `422` sem efeitos em
-        nenhuma linha. Uma compra existente compatível não é regravada e mantém sua categoria e
-        pagamentos, inclusive na reimportação da mesma fatura. A confirmação também devolve um
+        nenhuma linha. Uma compra existente compatível mantém sua categoria e pagamentos, inclusive na reimportação da
+        mesma fatura. Parcelas em aberto recebem o `amount` informado, com a diferença absorvida pela última
+        parcela em aberto e não importada; parcelas pagas não são alteradas. A confirmação também devolve um
         lançamento por linha; uma linha `existing` pode apenas associar um novo `purchase_id` ao
         lançamento existente. `candidates` lista UUIDs existentes compatíveis, inclusive em linhas
         que não exigem revisão; em `review`, `message` explica o conflito.

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -242,7 +243,57 @@ func importMatches(lookup models.CreditCardImportLookup, t models.Transaction) b
 		return false
 	}
 	inst, ok := findInstallment(t.Installments, lookup.Installment)
-	return ok && inst.InvoiceMonth == want.Installments[lookup.Installment-1].InvoiceMonth && inst.AmountCents == lookup.AmountCents
+	return ok && inst.InvoiceMonth == want.Installments[lookup.Installment-1].InvoiceMonth
+}
+
+// importInstallmentKey identifica uma parcela de um lançamento dentro do lote de importação.
+type importInstallmentKey struct {
+	transactionID uuid.UUID
+	number        int
+}
+
+var (
+	errImportPaidAmount        = errors.New("a parcela já foi paga com outro valor")
+	errImportNoFreeInstallment = errors.New("não há outra parcela em aberto para absorver a diferença do valor informado")
+	errImportNonPositive       = errors.New("a diferença do valor informado tornaria outra parcela não positiva")
+)
+
+// applyImportAmount fixa na parcela number o valor informado pelo banco, marcando-a como importada.
+// A diferença em relação ao valor atual sai da última parcela em aberto e não importada, mantendo a soma
+// igual ao total. changed é false quando a parcela já está fixada com esse valor.
+func applyImportAmount(t models.Transaction, number int, cents int64) (models.Transaction, bool, error) {
+	inst := t.Installments[number-1]
+	if inst.PaidDate != nil {
+		if inst.AmountCents != cents {
+			return t, false, errImportPaidAmount
+		}
+		return t, false, nil
+	}
+	if inst.Imported && inst.AmountCents == cents {
+		return t, false, nil
+	}
+	installments := slices.Clone(t.Installments)
+	diff := inst.AmountCents - cents
+	installments[number-1].AmountCents = cents
+	installments[number-1].Imported = true
+	if diff != 0 {
+		absorber := -1
+		for i := len(installments) - 1; i >= 0; i-- {
+			if i != number-1 && installments[i].PaidDate == nil && !installments[i].Imported {
+				absorber = i
+				break
+			}
+		}
+		if absorber < 0 {
+			return t, false, errImportNoFreeInstallment
+		}
+		if installments[absorber].AmountCents+diff <= 0 {
+			return t, false, errImportNonPositive
+		}
+		installments[absorber].AmountCents += diff
+	}
+	t.Installments = installments
+	return t, true, nil
 }
 
 func importSameLine(a, b models.CreditCardImportLookup) bool {
@@ -279,6 +330,7 @@ func reconcileImportRows(rows []importRow, matches [][]models.CreditCardImportMa
 		}
 	}
 
+	fixed := make(map[importInstallmentKey]int64)
 	writes := make([]models.CreditCardImportWrite, 0, len(rows))
 	var fields []FieldError
 	for i, row := range rows {
@@ -328,25 +380,37 @@ func reconcileImportRows(rows []importRow, matches [][]models.CreditCardImportMa
 				chosen = explicit
 			}
 			if chosen != nil {
+				key := importInstallmentKey{chosen.ID, lookup.Installment}
+				cents, seen := fixed[key]
 				if !importMatches(lookup, *chosen) {
 					conflict("os dados da compra ou da parcela não coincidem com o lançamento vinculado")
+				} else if seen && cents != lookup.AmountCents {
+					conflict("a mesma parcela aparece com valores diferentes no arquivo")
+				} else if updated, changed, err := applyImportAmount(*chosen, lookup.Installment, lookup.AmountCents); err != nil {
+					conflict(err.Error())
 				} else {
-					transaction = *chosen
+					transaction = updated
 					line.Status = "existing"
 					id := chosen.ID
 					line.TransactionID = &id
-					if lookup.PurchaseID != "" && byTransaction[id] == "" {
-						writes = append(writes, models.CreditCardImportWrite{Transaction: transaction, PurchaseID: lookup.PurchaseID, Link: true})
-						byPurchase[lookup.PurchaseID] = transaction
+					link := lookup.PurchaseID != "" && byTransaction[id] == ""
+					if changed || link {
+						writes = append(writes, models.CreditCardImportWrite{Transaction: updated, PurchaseID: lookup.PurchaseID, Update: changed, Link: link})
+					}
+					fixed[key] = lookup.AmountCents
+					if link {
+						byPurchase[lookup.PurchaseID] = updated
 						byTransaction[id] = lookup.PurchaseID
 					}
 				}
 			} else if len(line.Candidates) > 0 && row.action != "new" {
 				conflict("escolha uma candidata com transaction_id ou use action=new para criar uma compra distinta")
-			} else if transaction.Installments[lookup.Installment-1].AmountCents != lookup.AmountCents {
-				conflict("o valor da parcela difere do cronograma gerado; selecione uma compra existente compatível")
+			} else if created, _, err := applyImportAmount(transaction, lookup.Installment, lookup.AmountCents); err != nil {
+				conflict(err.Error())
 			} else {
+				transaction = created
 				writes = append(writes, models.CreditCardImportWrite{Transaction: transaction, PurchaseID: lookup.PurchaseID, Create: true, Link: lookup.PurchaseID != ""})
+				fixed[importInstallmentKey{transaction.ID, lookup.Installment}] = lookup.AmountCents
 				if lookup.PurchaseID != "" {
 					byPurchase[lookup.PurchaseID] = transaction
 					byTransaction[transaction.ID] = lookup.PurchaseID

@@ -35,5 +35,6 @@ type CreditCardImportWrite struct {
 	Transaction Transaction
 	PurchaseID  string
 	Create      bool
+	Update      bool
 	Link        bool
 }
