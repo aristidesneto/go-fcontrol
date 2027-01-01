@@ -294,7 +294,7 @@ func (r *TransactionRepository) installmentsByTransaction(ctx context.Context, i
 	rows, err := r.db.Query(ctx,
 		`SELECT transaction_id, number, amount_cents,
 		       (due_date::timestamp + TIME '12:00:00') AT TIME ZONE 'UTC',
-	       COALESCE(invoice_month, ''), paid_date
+	       COALESCE(invoice_month, ''), paid_date, amount_imported
 		FROM installments
 		WHERE transaction_id = ANY($1::uuid[])
 		ORDER BY transaction_id, number`,
@@ -309,7 +309,7 @@ func (r *TransactionRepository) installmentsByTransaction(ctx context.Context, i
 	for rows.Next() {
 		var transactionID uuid.UUID
 		var inst models.Installment
-		if err := rows.Scan(&transactionID, &inst.Number, &inst.AmountCents, &inst.DueDate, &inst.InvoiceMonth, &inst.PaidDate); err != nil {
+		if err := rows.Scan(&transactionID, &inst.Number, &inst.AmountCents, &inst.DueDate, &inst.InvoiceMonth, &inst.PaidDate, &inst.Imported); err != nil {
 			return nil, fmt.Errorf("scan installment: %w", err)
 		}
 		byTransaction[transactionID] = append(byTransaction[transactionID], inst)
@@ -331,9 +331,9 @@ func setTransactionFirstInstallment(t *models.Transaction) {
 func insertInstallments(ctx context.Context, tx pgx.Tx, t models.Transaction) error {
 	for _, inst := range t.Installments {
 		if _, err := tx.Exec(ctx,
-			`INSERT INTO installments (transaction_id, number, user_id, amount_cents, due_date, invoice_month, paid_date)
-			VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-			t.ID, inst.Number, t.UserID, inst.AmountCents, inst.DueDate, nullIfEmpty(inst.InvoiceMonth), inst.PaidDate,
+			`INSERT INTO installments (transaction_id, number, user_id, amount_cents, due_date, invoice_month, paid_date, amount_imported)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+			t.ID, inst.Number, t.UserID, inst.AmountCents, inst.DueDate, nullIfEmpty(inst.InvoiceMonth), inst.PaidDate, inst.Imported,
 		); err != nil {
 			return fmt.Errorf("insert installment %d: %w", inst.Number, err)
 		}

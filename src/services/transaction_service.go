@@ -533,14 +533,55 @@ func (s *TransactionService) applyCreditCard(ctx context.Context, t *models.Tran
 	return &cardInvoice{card: card, firstDue: firstDue}, nil
 }
 
+// keptInstallments devolve as parcelas de previous cujo valor não é recalculado: pagas ou importadas.
+// Só valem quando previous tem a mesma quantidade de parcelas e o mesmo total do novo cronograma;
+// caso contrário nenhuma parcela é mantida e o valor é refeito.
+func keptInstallments(total int64, count int, previous []models.Installment) map[int]models.Installment {
+	if len(previous) != count {
+		return nil
+	}
+	var sum int64
+	for _, p := range previous {
+		sum += p.AmountCents
+	}
+	if sum != total {
+		return nil
+	}
+	kept := make(map[int]models.Installment)
+	for _, p := range previous {
+		if p.PaidDate != nil || p.Imported {
+			kept[p.Number] = p
+		}
+	}
+	return kept
+}
+
 // buildSchedule gera as parcelas de um lançamento. Sem parcelamento, a única parcela é a 1.
-// O valor é dividido em centavos; a diferença de arredondamento vai para a última parcela.
+// Parcelas mantidas de previous (ver keptInstallments) conservam o valor; as demais dividem o restante
+// em centavos, e a diferença de arredondamento vai para a última parcela recalculada.
 // Com cartão (inv não nulo), cada parcela pertence à fatura do seu mês e vence no dia de vencimento do cartão.
 func buildSchedule(t models.Transaction, inv *cardInvoice, previous []models.Installment) []models.Installment {
 	count := max(t.InstallmentCount, 1)
+	kept := keptInstallments(t.AmountCents, count, previous)
 
-	baseCents := t.AmountCents / int64(count)
-	remainder := t.AmountCents - baseCents*int64(count)
+	var keptCents int64
+	for _, k := range kept {
+		keptCents += k.AmountCents
+	}
+	lastFree := -1
+	for i := count - 1; i >= 0; i-- {
+		if _, ok := kept[i+1]; !ok {
+			lastFree = i
+			break
+		}
+	}
+	var baseCents, remainder int64
+	if lastFree >= 0 {
+		open := t.AmountCents - keptCents
+		free := int64(count - len(kept))
+		baseCents = open / free
+		remainder = open - baseCents*free
+	}
 
 	paidByNumber := make(map[int]*time.Time, len(previous))
 	for _, p := range previous {
@@ -548,15 +589,18 @@ func buildSchedule(t models.Transaction, inv *cardInvoice, previous []models.Ins
 	}
 	installments := make([]models.Installment, count)
 	for i := range installments {
-		cents := baseCents
-		if i == count-1 {
-			cents += remainder
-		}
-
 		inst := models.Installment{
-			Number:      i + 1,
-			DueDate:     addMonthsEndOfMonth(t.DueDate, i),
-			AmountCents: cents,
+			Number:  i + 1,
+			DueDate: addMonthsEndOfMonth(t.DueDate, i),
+		}
+		if k, ok := kept[inst.Number]; ok {
+			inst.AmountCents = k.AmountCents
+			inst.Imported = k.Imported
+		} else {
+			inst.AmountCents = baseCents
+			if i == lastFree {
+				inst.AmountCents += remainder
+			}
 		}
 		if inv != nil {
 			dueMonth := inv.firstDue.AddDate(0, i, 0)

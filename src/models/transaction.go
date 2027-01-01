@@ -31,6 +31,7 @@ type Installment struct {
 	AmountCents  int64      `json:"amount_cents"`            // Valor da parcela em centavos
 	PaidDate     *time.Time `json:"paid_date,omitempty"`     // Data em que foi paga (se houver)
 	InvoiceMonth string     `json:"invoice_month,omitempty"` // Fatura (YYYY-MM) da parcela; só com cartão
+	Imported     bool       `json:"-"`                       // Valor informado pelo banco na importação; preservado em edições e reimportações
 }
 
 // TransactionInput é o payload de criação/alteração. Campos gerados pelo servidor

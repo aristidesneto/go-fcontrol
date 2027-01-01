@@ -96,6 +96,24 @@ func TestSetInstallmentPaidMissingTransactionMapsNotFound(t *testing.T) {
 	}
 }
 
+func TestBuildScheduleKeepsImportedAmountOnlyWhileTotalUnchanged(t *testing.T) {
+	previous := []models.Installment{
+		{Number: 1, AmountCents: 340, Imported: true},
+		{Number: 2, AmountCents: 300},
+		{Number: 3, AmountCents: 360},
+	}
+
+	t.Run("same total keeps imported and rebalances open", func(t *testing.T) {
+		got := buildSchedule(models.Transaction{AmountCents: 1000, InstallmentCount: 3}, nil, previous)
+		requireInstallmentAmounts(t, got, []int64{340, 330, 330}, []bool{true, false, false})
+	})
+
+	t.Run("new total regenerates without imported amounts", func(t *testing.T) {
+		got := buildSchedule(models.Transaction{AmountCents: 1200, InstallmentCount: 3}, nil, previous)
+		requireInstallmentAmounts(t, got, []int64{400, 400, 400}, []bool{false, false, false})
+	})
+}
+
 func TestBuildScheduleKeepsPaidDateByInstallmentNumber(t *testing.T) {
 	paidAt := time.Date(2027, 1, 10, 0, 0, 0, 0, time.UTC)
 	previous := []models.Installment{
