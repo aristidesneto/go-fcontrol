@@ -12,10 +12,10 @@ info:
     Sem token válido: 401. Recursos de outro usuário retornam 404 (não é revelada a existência).
 
     Fluxo: `POST /auth/login` retorna o `access_token` e grava o refresh token em cookie
-    HttpOnly restrito a `/auth`. `POST /auth/refresh` rotaciona o refresh token.
+    HttpOnly restrito a `/api/auth`. `POST /auth/refresh` rotaciona o refresh token.
     Reuso de refresh token revoga toda a família de sessões.
 servers:
-  - url: http://localhost:8080
+  - url: http://localhost:8080/api
     description: Fcontrol API local
 security:
   - bearerAuth: []
@@ -64,7 +64,7 @@ paths:
               password: senha-forte-123
       responses:
         "200":
-          description: Autenticado. Refresh token em cookie `refresh_token` (HttpOnly, Secure, SameSite=Lax, path `/auth`).
+          description: Autenticado. Refresh token em cookie `refresh_token` (HttpOnly, Secure, SameSite=Lax, path `/api/auth`).
           content:
             application/json:
               schema:
@@ -866,7 +866,7 @@ paths:
         purchase_date;description;installment;total_installments;amount;purchase_total_amount;purchase_reference;purchase_id
         2026-11-03;Compra exemplo;2;3;10,00;30,00;2026-12;compra-exemplo-1
         CSV
-        curl -X POST "http://localhost:8080/credit-card/$CARD_ID/import" \
+        curl -X POST "http://localhost:8080/api/credit-card/$CARD_ID/import" \
           -H "Authorization: Bearer $ACCESS_TOKEN" \
           -F "file=@fatura-exemplo.csv;type=text/csv" \
           -F "category_id=$CATEGORY_ID" -F "invoice_month=2026-12" -F "dry_run=true"

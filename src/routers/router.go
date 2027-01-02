@@ -13,7 +13,9 @@ import (
 func InitRouter(router *gin.Engine) error {
 	tokens := services.NewTokenService(configs.EnvConfig.Auth.JWTSecret)
 
-	router.GET("/", func(c *gin.Context) {
+	api := router.Group("/api")
+
+	api.GET("", func(c *gin.Context) {
 		c.JSON(200, gin.H{
 			"message": "Welcome to FControl API 2",
 		})
@@ -26,7 +28,7 @@ func InitRouter(router *gin.Engine) error {
 	transactionService := services.NewTransactionService(transactionRepo, categoryRepo, creditCardRepo)
 	transactionController := controllers.NewTransactionController(transactionService)
 	creditCardImportController := controllers.NewCreditCardImportController(transactionService)
-	expense := router.Group("/transaction", middlewares.RequireAuth(tokens))
+	expense := api.Group("/transaction", middlewares.RequireAuth(tokens))
 	{
 		expense.GET("", transactionController.GetTransaction)
 		expense.GET("/:id", transactionController.GetTransactionByID)
@@ -41,7 +43,7 @@ func InitRouter(router *gin.Engine) error {
 	dashboardController := controllers.NewDashboardController(
 		services.NewDashboardService(repositories.NewDashboardRepository(configs.DB)),
 	)
-	dashboard := router.Group("/dashboard", middlewares.RequireAuth(tokens))
+	dashboard := api.Group("/dashboard", middlewares.RequireAuth(tokens))
 	{
 		dashboard.GET("/summary", dashboardController.GetSummary)
 	}
@@ -49,7 +51,7 @@ func InitRouter(router *gin.Engine) error {
 	// Users
 	userRepo := repositories.NewUserRepository(configs.DB)
 	userController := controllers.NewUserController(services.NewUserService(userRepo))
-	user := router.Group("/user")
+	user := api.Group("/user")
 	{
 		user.POST("/register", userController.CreateUser)
 	}
@@ -59,7 +61,7 @@ func InitRouter(router *gin.Engine) error {
 	if err != nil {
 		return err
 	}
-	auth := router.Group("/auth")
+	auth := api.Group("/auth")
 	{
 		auth.POST("/login", authController.Login)
 		auth.POST("/refresh", authController.Refresh)
@@ -69,7 +71,7 @@ func InitRouter(router *gin.Engine) error {
 
 	// Categories
 	categoryController := controllers.NewCategoryController(services.NewCategoryService(categoryRepo))
-	category := router.Group("/category", middlewares.RequireAuth(tokens))
+	category := api.Group("/category", middlewares.RequireAuth(tokens))
 	{
 		category.GET("/all", categoryController.GetCategory)
 		category.POST("", categoryController.CreateCategory)
@@ -79,7 +81,7 @@ func InitRouter(router *gin.Engine) error {
 
 	// Cartões de crédito
 	creditCardController := controllers.NewCreditCardController(services.NewCreditCardService(creditCardRepo))
-	creditCard := router.Group("/credit-card", middlewares.RequireAuth(tokens))
+	creditCard := api.Group("/credit-card", middlewares.RequireAuth(tokens))
 	{
 		creditCard.GET("", creditCardController.GetCreditCards)
 		creditCard.GET("/summary", creditCardController.GetCreditCardSummary)

@@ -15,7 +15,7 @@ import (
 
 const (
 	refreshCookieName   = "refresh_token"
-	refreshCookiePath   = "/auth"
+	refreshCookiePath   = "/api/auth"
 	refreshCookieMaxAge = 30 * 24 * 60 * 60
 	maxAuthBodyBytes    = 4 << 10
 )

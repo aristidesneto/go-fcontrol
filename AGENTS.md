@@ -82,7 +82,7 @@ Controllers (padrão a seguir):
 
 ## Autenticação e segurança
 
-- Rotas de lançamento, categoria e cartão ficam em grupo com `middlewares.RequireAuth(tokens)`. Rotas públicas: `POST /user`, `POST /auth/login`, `POST /auth/refresh`, `POST /auth/logout`.
+- Rotas de lançamento, categoria e cartão ficam em grupo com `middlewares.RequireAuth(tokens)`. Rotas públicas: `POST /api/user/register`, `POST /api/auth/login`, `POST /api/auth/refresh`, `POST /api/auth/logout`.
 - **Toda** consulta, atualização e remoção filtra por dono: `WHERE id = $1 AND user_id = $2`. Nunca buscar só por `id`.
 - Não confiar em `user_id`, `category_id`, `credit_card_id` ou valores do body sem verificar existência e propriedade. Ex.: lançamento com cartão valida que o cartão é do mesmo usuário; categoria precisa ser do mesmo usuário e do mesmo tipo.
 - SQL sempre parametrizado (`$1`, `$2`). Nunca montar SQL com string do usuário. Busca textual usa `ILIKE` com valor parametrizado, escapando `%`, `_` e `\`.
@@ -93,7 +93,7 @@ Controllers (padrão a seguir):
 
 ### Importação de faturas de cartão
 
-- `POST /credit-card/:id/import` recebe CSV por `multipart/form-data`; a prévia (`dry_run=true`, padrão) não grava. A confirmação (`dry_run=false`) reconcilia e grava o lote atomicamente.
+- `POST /api/credit-card/:id/import` recebe CSV por `multipart/form-data`; a prévia (`dry_run=true`, padrão) não grava. A confirmação (`dry_run=false`) reconcilia e grava o lote atomicamente.
 - `purchase_reference` é o mês da fatura, não o identificador da compra. `purchase_id` identifica a compra dentro do usuário e cartão; use o mesmo valor nas faturas seguintes. Para compras já cadastradas sem vínculo, a prévia apresenta candidatas para confirmação explícita com `transaction_id`. `action=new` confirma uma compra distinta.
 - Não presumir que compras parecidas sejam duplicatas nem sobrescrever categoria ou pagamento de uma compra conciliada. Parcelas anteriores criadas na importação ficam em aberto. O contrato de CSV, os limites e a resolução de conflitos estão em `openapi.yaml` e `README.md`.
 - A tabela `credit_card_import_identities` é uma associação de importação sem `id` próprio, identificada por `(user_id, credit_card_id, purchase_id)` e vinculada ao lançamento pelo mesmo usuário e cartão. Essa exceção não substitui a regra de `id` UUID para tabelas de recursos.
